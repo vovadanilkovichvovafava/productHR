@@ -976,3 +976,31 @@ describe('ИИ-резюме и оригинал', () => {
     expect(originalResumeFile([ai, aiPage])).toBeUndefined();
   });
 });
+
+
+// Эльвира, 30.11.2026: «наши комментарии, особенно по собеседованиям, не должны
+// уходить из карточки, даже если мы открепляли человека от воронки».
+describe('buildStageContainers — комментарии убранной воронки', () => {
+  const ev = [] as never[];
+  it('попадают в живой блок оставшейся воронки, а не теряются', () => {
+    const out = buildStageContainers({
+      status: 'applied',
+      liveApplicationId: 2038,
+      liveEvents: undefined,
+      liveVacancyTitle: 'Трафик',
+      allEntityFiles: [] as EntityFile[],
+      card: card({ name: 'Кандидат', extra_data: { notes: [
+        { id: 'sobes', text: 'собес: вовлеченная', vacancy_id: 195 },
+        { id: 'traffic', text: 'по трафику', vacancy_id: 125 },
+        { id: 'common', text: 'общий' },
+      ] } }),
+      liveBlocks: [
+        { application_id: 2038, vacancy_id: 125, vacancy_title: 'Трафик', current_stage: 'applied', events: ev },
+        { application_id: 3000, vacancy_id: 300, vacancy_title: 'SEO', current_stage: 'applied', events: ev },
+      ],
+    });
+    const live = out.filter((c) => c.origin === 'live');
+    expect(live[0].notes.map((n) => n.id).sort()).toEqual(['common', 'sobes', 'traffic']);
+    expect(live[1].notes).toEqual([]);
+  });
+});

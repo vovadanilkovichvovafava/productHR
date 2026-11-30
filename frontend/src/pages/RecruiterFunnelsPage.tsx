@@ -443,6 +443,11 @@ export default function RecruiterFunnelsPage() {
   // воронки. Строим KanbanCard-форму из selectedCandidate + entityExtraData и
   // стек контейнеров через ту же чистую модель buildStageContainers, что и
   // AllCandidatesPage — без форка поведения. ───
+  // Только лента ВЫБРАННОГО кандидата — чужая (ещё не сменившаяся) не годится.
+  const entityActivity = useMemo(
+    () => (activityState.entityId === (selectedCandidate?.entity_id ?? null) ? activityState.blocks : []),
+    [activityState, selectedCandidate?.entity_id],
+  );
   const funnelCard = useMemo<KanbanCard | null>(() => {
     if (!selectedCandidate) return null;
     return {
@@ -468,13 +473,21 @@ export default function RecruiterFunnelsPage() {
         const ed = (entityExtraData || {}) as Record<string, unknown>;
         const allNotes = Array.isArray(ed.notes) ? (ed.notes as Array<Record<string, unknown>>) : null;
         if (!allNotes) return ed;
+        // + комментарии воронки, из которой кандидата убрали (её заявки уже нет
+        // среди его воронок): Эльвира, 30.11.2026 — «наши комментарии, особенно
+        // по собеседованиям, не должны уходить из карточки, даже если мы
+        // открепляли человека от воронки».
+        const liveVacancyIds = new Set(entityActivity.map((b) => b.vacancy_id));
         const scoped = allNotes.filter(
-          (n) => n?.vacancy_id == null || n.vacancy_id === selectedVacancyId,
+          (n) =>
+            n?.vacancy_id == null ||
+            n.vacancy_id === selectedVacancyId ||
+            (entityActivity.length > 0 && !liveVacancyIds.has(n.vacancy_id as number)),
         );
         return { ...ed, notes: scoped };
       })(),
     };
-  }, [selectedCandidate, entityExtraData, dupCard, selectedVacancyId]);
+  }, [selectedCandidate, entityExtraData, dupCard, selectedVacancyId, entityActivity]);
 
   // Ярлыки у ФИО редактирует TagPicker (variant='headline') — он сам ходит в
   // справочник меток. Здесь остаётся только запрет для «Наблюдателя».
@@ -483,11 +496,6 @@ export default function RecruiterFunnelsPage() {
   // «Первичный» блок = заявка на текущую вакансию воронки (если определима),
   // иначе первый блок активности. Его applicationId/events/vacancyTitle уходят в
   // живой контейнер; статус живого = статус самого кандидата (его текущий этап).
-  // Только лента ВЫБРАННОГО кандидата — чужая (ещё не сменившаяся) не годится.
-  const entityActivity = useMemo(
-    () => (activityState.entityId === (selectedCandidate?.entity_id ?? null) ? activityState.blocks : []),
-    [activityState, selectedCandidate?.entity_id],
-  );
   const primaryBlock = useMemo(() => {
     if (entityActivity.length === 0) return undefined;
     return (

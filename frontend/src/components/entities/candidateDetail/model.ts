@@ -470,8 +470,13 @@ export function buildStageContainers(params: {
 
   // Заявки по воронкам: карточка на каждую. Комментарии раскладываем по своей
   // воронке (note.vacancy_id); «общие» (без воронки, легаси) — в первую карточку,
-  // чтобы не задваивались.
+  // чтобы не задваивались. Туда же — комментарии воронки, из которой кандидата
+  // убрали (её живого блока нет): Эльвира, 30.11.2026 — «наши комментарии,
+  // особенно по собеседованиям, не должны уходить из карточки, даже если мы
+  // открепляли человека от воронки». Подпись «воронка «…»» у такого
+  // комментария ставит панель (resolveNoteVacancyLabel).
   const _blocks = (liveBlocks || []).filter((b) => b && b.application_id);
+  const _liveVacancyIds = new Set(_blocks.map((b) => b.vacancy_id).filter((v) => v != null));
   const liveContainers: StageContainer[] = _blocks.length
     ? _blocks.map((b, i) => ({
         origin: "live" as const,
@@ -480,7 +485,7 @@ export function buildStageContainers(params: {
         name: card.name,
         notes: _liveNotes.filter((n) => {
           const nv = (n as { vacancy_id?: number | null })?.vacancy_id;
-          return nv == null ? i === 0 : nv === b.vacancy_id;
+          return nv == null || !_liveVacancyIds.has(nv) ? i === 0 : nv === b.vacancy_id;
         }),
         resumeDemos: i === 0 ? _resumeDemos : [],
         vacancyTitle: b.vacancy_title ?? null,

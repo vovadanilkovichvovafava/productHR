@@ -306,6 +306,16 @@ export const InfoTab = memo(function InfoTab({
       vacancyId != null ? vacancyTitleById.get(vacancyId) ?? null : null,
     [vacancyTitleById],
   );
+  // Комментарий воронки, из которой кандидата убрали, лежит в живом блоке —
+  // подписываем, откуда он («воронка «Куратор»»). Свои комментарии блока — без
+  // подписи, как раньше.
+  const resolveRemovedNoteLabel = useCallback(
+    (vacancyId?: number | null): string | null => {
+      if (vacancyId == null || vacancyTitleById.has(vacancyId)) return null;
+      return removedFunnels.find((f) => f.vacancy_id === vacancyId)?.vacancy_title ?? null;
+    },
+    [vacancyTitleById, removedFunnels],
+  );
 
   // Этапы по каждой воронке кандидата (для шапки живого контейнера, если он в
   // ≥2 воронках): вместо одного «общего» этапа — список «этап → воронка» цветными
@@ -935,7 +945,7 @@ export const InfoTab = memo(function InfoTab({
           // этап и название воронки. Список «этапы по воронкам» и бейдж воронки
           // у комментария остаются только в запасном виде (заявок нет).
           resolveNoteVacancyLabel={
-            activityBlocks.length > 0 ? undefined : resolveNoteVacancyLabel
+            activityBlocks.length > 0 ? resolveRemovedNoteLabel : resolveNoteVacancyLabel
           }
           funnelStages={
             c.origin === "live" && activityBlocks.length === 0
@@ -957,6 +967,8 @@ export const InfoTab = memo(function InfoTab({
           applicationId={-f.application_id}
           vacancyTitle={`${f.vacancy_title || "Воронка"} · убран(а) из воронки${f.removed_by_name ? ` · ${f.removed_by_name}` : ""}${f.removed_at ? `, ${parseServerDate(f.removed_at).toLocaleDateString("ru")}` : ""}`}
           currentStage={f.stage || "rejected"}
+          // Комментарии этой воронки — в живом блоке (с подписью «воронка «…»»),
+          // а не здесь: Эльвира, 30.11.2026.
           notes={[]}
           events={f.events}
           readonly
