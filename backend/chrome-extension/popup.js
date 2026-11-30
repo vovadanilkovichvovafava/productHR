@@ -696,6 +696,109 @@ async function fetchOriginalResumePdf(source) {
   }
 }
 
+// ── Скриншот всей страницы резюме (2.2.0) ──
+// Мария, 30.11.2026: оригинал резюме из расширения — «да, скриншот»; ИИ-резюме
+// сервер больше не делает. Берём, когда PDF с сайта нет (LinkedIn, Хабр, hh
+// не отдал): прокручиваем страницу экранами, снимаем видимую часть и склеиваем
+// в одну картинку. Шапки с position: fixed/sticky прячем после первого кадра,
+// иначе они повторялись бы на каждом экране.
+const SHOT_MAX_HEIGHT = 15000; // css px — длиннее не склеиваем
+const SHOT_MAX_STEPS = 20;
+const SHOT_OUT_WIDTH = 1200;   // ширина итоговой картинки, px
+
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+function loadImage(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = src;
+  });
+}
+
+async function captureResumeScreenshot() {
+  let tab = null;
+  let run = null;
+  let startY = 0;
+  try {
+    const tabs = await new Promise((r) => chrome.tabs.query({ active: true, currentWindow: true }, r));
+    tab = tabs && tabs[0];
+    if (!tab || !tab.id) return null;
+    run = async (func, args = []) => {
+      const res = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func, args });
+      return res && res[0] ? res[0].result : null;
+    };
+    const info = await run(() => ({
+      h: Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0),
+      vh: window.innerHeight,
+      vw: window.innerWidth,
+      y: window.scrollY,
+    }));
+    if (!info || !info.vh || !info.vw) return null;
+    startY = info.y;
+    const total = Math.min(info.h, SHOT_MAX_HEIGHT);
+    const steps = [];
+    for (let y = 0; y < total && steps.length < SHOT_MAX_STEPS; y += info.vh) {
+      steps.push(Math.min(y, Math.max(0, total - info.vh)));
+    }
+    const shots = [];
+    for (let i = 0; i < steps.length; i++) {
+      await run((y) => window.scrollTo(0, y), [steps[i]]);
+      if (i === 1) {
+        await run(() => {
+          const hidden = [];
+          for (const el of document.querySelectorAll('body *')) {
+            const pos = getComputedStyle(el).position;
+            if (pos === 'fixed' || pos === 'sticky') {
+              hidden.push([el, el.style.visibility]);
+              el.style.visibility = 'hidden';
+            }
+          }
+          window.__hrBotShotHidden = hidden;
+        });
+      }
+      // captureVisibleTab — не чаще двух раз в секунду.
+      await sleep(i === 0 ? 300 : 600);
+      const dataUrl = await new Promise((res) => {
+        chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 85 }, (d) => {
+          res(chrome.runtime.lastError ? null : d);
+        });
+      });
+      if (!dataUrl) break;
+      shots.push({ y: steps[i], dataUrl });
+    }
+    if (!shots.length) return null;
+    const imgs = await Promise.all(shots.map((sh) => loadImage(sh.dataUrl)));
+    const dpr = imgs[0].width / info.vw;
+    const k = Math.min(1, SHOT_OUT_WIDTH / imgs[0].width);
+    const last = shots[shots.length - 1];
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(imgs[0].width * k);
+    canvas.height = Math.round((last.y + info.vh) * dpr * k);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    shots.forEach((sh, i) => {
+      ctx.drawImage(imgs[i], 0, Math.round(sh.y * dpr * k), canvas.width, Math.round(imgs[i].height * k));
+    });
+    return canvas.toDataURL('image/jpeg', 0.82).split(',')[1] || null;
+  } catch (e) {
+    console.warn('[Magic Button] screenshot failed', e);
+    return null;
+  } finally {
+    if (run) {
+      try {
+        await run((y) => {
+          for (const [el, v] of window.__hrBotShotHidden || []) el.style.visibility = v;
+          window.__hrBotShotHidden = null;
+          window.scrollTo(0, y);
+        }, [startY]);
+      } catch (e) { /* вкладку закрыли — не важно */ }
+    }
+  }
+}
+
 async function apiRequest(method, path, body, timeoutMs = 80000) {
   const resp = await rawApiRequest(method, path, body, timeoutMs);
   if (resp && resp.authExpired) await handleAuthExpired();
@@ -797,8 +900,16 @@ document.getElementById('addBtn').addEventListener('click', async () => {
     const manualName = document.getElementById('manualName')?.value?.trim();
     const finalName = (parsedData.name_is_placeholder && manualName) ? manualName : parsedData.full_name;
     const resumePdf = await fetchOriginalResumePdf(parsedData.source);
+    // Нет PDF с сайта — скриншот страницы (2.2.0). ИИ-резюме сервер не делает.
+    let resumeShot = null;
+    if (!resumePdf) {
+      btn.textContent = 'Сохраняем резюме…';
+      resumeShot = await captureResumeScreenshot();
+      btn.textContent = 'Добавляем…';
+    }
     const resp = await apiRequest('POST', '/api/magic-button/parse', {
       resume_pdf_base64: resumePdf,
+      resume_screenshot_base64: resumeShot,
       full_name: finalName,
       email: parsedData.email || manualEmail || null,
       phone: parsedData.phone || manualPhone || null,

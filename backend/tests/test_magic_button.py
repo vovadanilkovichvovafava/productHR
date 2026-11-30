@@ -24,13 +24,13 @@ def _h(u):
 
 @pytest.fixture(autouse=True)
 def no_background(monkeypatch):
-    # Фон после ответа (фото с hh, ИИ-профиль) открывает свои соединения и ходит
-    # в сеть — в тестах не нужен.
+    # Фон после ответа (фото с hh, оригинал резюме) открывает свои соединения
+    # и ходит в сеть — в тестах не нужен.
     async def noop(*a, **k):
         return None
-    monkeypatch.setattr(magic_button, "_generate_resume_files", noop)
     monkeypatch.setattr(magic_button, "_download_candidate_photo_eager", noop)
     monkeypatch.setattr(magic_button, "_attach_original_resume_pdf", noop)
+    monkeypatch.setattr(magic_button, "_attach_resume_screenshot", noop)
 
 
 @pytest.fixture
@@ -147,31 +147,45 @@ async def test_extension_version(client, admin_user):
     assert r.json()["version"].count(".") == 2
 
 
+JPEG = b"\xff\xd8\xff\xe0" + b"0" * 32
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pdf, expected", [
-    (b"%PDF-1.4 hh resume", "original"),   # оригинал с сайта — без ИИ
-    (b"<html>login</html>", "ai"),         # hh вернул страницу входа — ИИ-профиль
-    (None, "ai"),                          # старое расширение — как раньше
+@pytest.mark.parametrize("pdf, shot, expected", [
+    (b"%PDF-1.4 hh resume", JPEG, "original"),   # PDF с сайта главнее скриншота
+    (None, JPEG, "screenshot"),                  # LinkedIn/Хабр — скриншот страницы
+    (b"<html>login</html>", PNG, "screenshot"),  # hh вернул страницу входа — скриншот
+    (None, b"<html>", None),                     # не картинка — ничего
+    (None, None, None),                          # старое расширение — ничего, ИИ не зовём
 ])
-async def test_original_hh_pdf_replaces_ai_profile(client, admin_user, org_owner, monkeypatch, pdf, expected):
-    """Мария, 16.11.2026: резюме из расширения — «скрином» сайта, а не ИИ-анализом."""
+async def test_resume_original_or_screenshot_never_ai(
+    client, admin_user, org_owner, monkeypatch, pdf, shot, expected,
+):
+    """Мария, 16.11 и 30.11.2026: резюме из расширения — оригинал с сайта
+    («да, скриншот»), ИИ-резюме не делаем вовсе («оно кривое»)."""
     import base64
     calls = []
-
-    async def ai(*a, **k):
-        calls.append("ai")
 
     async def original(entity_id, org_id, user_id, pdf_bytes, source):
         calls.append(("original", pdf_bytes, source))
 
-    monkeypatch.setattr(magic_button, "_generate_resume_files", ai)
+    async def screenshot(entity_id, org_id, user_id, image_bytes, source):
+        calls.append(("screenshot", image_bytes, source))
+
     monkeypatch.setattr(magic_button, "_attach_original_resume_pdf", original)
+    monkeypatch.setattr(magic_button, "_attach_resume_screenshot", screenshot)
+    assert not hasattr(magic_button, "_generate_resume_files")
     body = _payload(full_name="Оригинал Резюме")
     if pdf is not None:
         body["resume_pdf_base64"] = base64.b64encode(pdf).decode()
+    if shot is not None:
+        body["resume_screenshot_base64"] = "data:image/jpeg;base64," + base64.b64encode(shot).decode()
     r = await client.post("/api/magic-button/parse", headers=_h(admin_user), json=body)
     assert r.status_code == 200, r.text
     if expected == "original":
         assert calls == [("original", pdf, "hh.ru")]
+    elif expected == "screenshot":
+        assert calls == [("screenshot", shot, "hh.ru")]
     else:
-        assert calls == ["ai"]
+        assert calls == []

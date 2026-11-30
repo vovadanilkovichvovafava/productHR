@@ -13,6 +13,7 @@ import { SALARY_INPUT_CURRENCIES } from "@/utils/currency";
 import { calculateAge } from "@/utils/date";
 import type { KanbanCard } from "@/services/api/candidates";
 import { updateEntity, getEntity, getEntityFiles, downloadEntityFile, deleteEntity } from "@/services/api/entities";
+import { originalResumeFile } from "@/components/entities/candidateDetail/model";
 import DatePickerFactorial from "@/factorial/components/DatePickerFactorial";
 
 import { backdropClose } from '@/utils/backdropClose';
@@ -346,8 +347,10 @@ function EditCandidateForm({
     setDownloadingResume(true);
     try {
       const files = await getEntityFiles(card.id);
+      // Оригинал, а не страницы-картинки; у старых кандидатов без оригинала —
+      // их ИИ-резюме, как раньше (30.11.2026).
       const resumeFile =
-        files.find((f) => f.file_type === "resume") || files[0];
+        originalResumeFile(files) || files.find((f) => f.file_type === "resume");
       if (!resumeFile) {
         toast.error("Файл резюме не найден");
         return;

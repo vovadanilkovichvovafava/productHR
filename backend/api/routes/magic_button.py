@@ -83,11 +83,15 @@ class MagicButtonData(BaseModel):
     comment: Optional[str] = None
 
     # Оригинальный PDF резюме с hh.ru/rabota.by (кнопка «Скачать» → PDF на
-    # самом сайте), base64. Расширение с 2.1.0 берёт его под входом рекрутёра.
-    # Есть — во вкладке «Резюме» будет страница как на сайте, а не ИИ-профиль
-    # (Мария, 16.11.2026: «возможно ли всех в виде скрина»). Нет (старое
-    # расширение, LinkedIn/Хабр, hh не отдал) — ИИ-профиль, как раньше.
+    # самом сайте), base64. Расширение с 2.1.0 берёт его под входом рекрутёра
+    # (Мария, 16.11.2026: «возможно ли всех в виде скрина»).
     resume_pdf_base64: Optional[str] = None
+    # Скриншот всей страницы резюме (JPEG, base64) — с 2.2.0, когда PDF с
+    # сайта нет (LinkedIn, Хабр, hh не отдал). Мария, 30.11.2026: оригинал
+    # резюме из расширения — «да, скриншот». ИИ-резюме больше не делаем:
+    # нет ни PDF, ни скриншота (старое расширение) — во вкладке «Резюме»
+    # пусто, резюме открывается по ссылке «Источник».
+    resume_screenshot_base64: Optional[str] = None
 
 class MagicButtonResponse(BaseModel):
     success: bool
@@ -524,39 +528,22 @@ async def _do_magic_parse(data, db, current_user, background_tasks: BackgroundTa
         background_tasks.add_task(
             _download_candidate_photo_eager, entity_id, org_id, user_id, data.photo_url, data.full_name
         )
-    candidate_data = {
-        "full_name": data.full_name,
-        "position": data.position,
-        "email": data.email,
-        "phone": data.phone,
-        "telegram": data.telegram,
-        "city": data.city,
-        "age": data.age,
-        "birthday": data.birthday,
-        "gender": data.gender,
-        "salary": data.salary,
-        "total_experience": data.total_experience,
-        "experience_summary": data.experience_summary,
-        "experience_descriptions": data.experience_descriptions,
-        "skills": data.skills,
-        "languages": data.languages,
-        "education": data.education,
-        "certifications": data.certifications,
-        "summary": data.summary,
-        "photo_url": data.photo_url,
-    }
     original_pdf = _decode_original_pdf(data.resume_pdf_base64, entity_id)
+    screenshot = None if original_pdf else _decode_screenshot(data.resume_screenshot_base64, entity_id)
     if original_pdf:
         background_tasks.add_task(
             _attach_original_resume_pdf, entity_id, org_id, user_id, original_pdf, data.source,
         )
-    else:
+    elif screenshot:
         background_tasks.add_task(
-            _generate_resume_files, entity_id, org_id, user_id, candidate_data
+            _attach_resume_screenshot, entity_id, org_id, user_id, screenshot, data.source,
         )
+    # ИИ-резюме («Профиль_….pdf») больше не генерируем (Мария, 30.11.2026:
+    # «вообще везде давай ИИ резюме уберем, оно кривое»).
     logger.info(
         "MAGIC_RESUME: entity=%s source=%s resume=%s",
-        entity_id, data.source, "original_pdf" if original_pdf else "ai_profile",
+        entity_id, data.source,
+        "original_pdf" if original_pdf else "screenshot" if screenshot else "none",
     )
 
     return MagicButtonResponse(
@@ -631,7 +618,7 @@ ORIGINAL_PDF_MAX_BYTES = 10 * 1024 * 1024
 
 def _decode_original_pdf(b64: Optional[str], entity_id: int) -> Optional[bytes]:
     """PDF резюме с сайта, присланный расширением. Не PDF / слишком большой /
-    битый base64 — None (тогда делаем ИИ-профиль, как раньше)."""
+    битый base64 — None."""
     if not b64:
         return None
     import base64
@@ -648,6 +635,62 @@ def _decode_original_pdf(b64: Optional[str], entity_id: int) -> Optional[bytes]:
         )
         return None
     return raw
+
+
+SCREENSHOT_MAX_BYTES = 12 * 1024 * 1024
+
+
+def _decode_screenshot(b64: Optional[str], entity_id: int) -> Optional[bytes]:
+    """Скриншот страницы резюме от расширения: JPEG или PNG, не больше
+    SCREENSHOT_MAX_BYTES. Иначе None."""
+    if not b64:
+        return None
+    import base64
+    import binascii
+    if b64.startswith("data:"):
+        b64 = b64.split(",", 1)[-1]
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except (binascii.Error, ValueError):
+        logger.warning("MAGIC_RESUME: entity=%s screenshot is not base64", entity_id)
+        return None
+    is_jpeg = raw[:3] == b"\xff\xd8\xff"
+    is_png = raw[:8] == b"\x89PNG\r\n\x1a\n"
+    if not (is_jpeg or is_png) or len(raw) > SCREENSHOT_MAX_BYTES:
+        logger.warning(
+            "MAGIC_RESUME: entity=%s screenshot rejected (%s bytes, head=%r)",
+            entity_id, len(raw), raw[:8],
+        )
+        return None
+    return raw
+
+
+async def _attach_resume_screenshot(
+    entity_id: int, org_id: int, user_id: int, image_bytes: bytes, source: str,
+):
+    """Фоном: скриншот страницы резюме → файл резюме карточки (вкладка «Резюме»
+    показывает его картинкой, «Скачать оригинал» отдаёт его же). ИИ не зовём."""
+    from ..database import AsyncSessionLocal
+
+    site = (source or "сайта").strip()
+    is_png = image_bytes[:4] == b"\x89PNG"
+    ext, mime = ("png", "image/png") if is_png else ("jpg", "image/jpeg")
+    try:
+        async with AsyncSessionLocal() as db:
+            if await db.get(Entity, entity_id) is None:
+                return
+            db.add(EntityFile(
+                entity_id=entity_id, org_id=org_id, file_type=EntityFileType.resume,
+                file_name=f"Резюме с {site}.{ext}", file_path="", file_size=len(image_bytes),
+                mime_type=mime, description=f"Резюме с {site} (скриншот страницы)",
+                uploaded_by=user_id, file_data=image_bytes,
+            ))
+            await db.commit()
+            logger.info(
+                "MAGIC_RESUME: screenshot saved for entity %s (%s bytes)", entity_id, len(image_bytes),
+            )
+    except Exception as e:  # noqa: BLE001
+        logger.exception("MAGIC_RESUME: screenshot failed for entity %s: %s", entity_id, e)
 
 
 async def _attach_original_resume_pdf(
@@ -731,127 +774,6 @@ def _tmp_pdf(pdf_bytes: bytes) -> Path:
     f.close()
     return Path(f.name)
 
-
-async def _generate_resume_files(
-    entity_id: int, org_id: int, user_id: int, candidate_data: dict
-):
-    """Background task: AI summary → PDF → JPEG → attach to entity."""
-    from ..database import AsyncSessionLocal
-    from ..services.resume_generator import (
-        generate_ai_summary, generate_candidate_pdf, pdf_to_jpeg,
-    )
-
-    try:
-        logger.info(f"Generating AI resume for entity {entity_id}...")
-
-        # 1. AI summary
-        markdown = await generate_ai_summary(candidate_data)
-        logger.info(f"AI summary generated for entity {entity_id}: {len(markdown)} chars")
-
-        # 1b. Download photo if URL was parsed by the extension. Photo is used
-        # both inside the PDF and saved as a separate image file on the entity
-        # so the UI can load it from files even if extra_data.photo_url is lost.
-        photo_bytes = None
-        photo_mime = None
-        photo_url = candidate_data.get("photo_url")
-        if photo_url:
-            try:
-                import httpx
-                async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-                    resp = await client.get(photo_url)
-                    if resp.status_code == 200:
-                        ct = resp.headers.get("content-type", "").lower()
-                        if ct.startswith("image/"):
-                            photo_bytes = resp.content
-                            photo_mime = ct.split(";")[0].strip()
-                            logger.info(
-                                f"Downloaded candidate photo for entity {entity_id}: "
-                                f"{len(photo_bytes)} bytes, {photo_mime}"
-                            )
-                        else:
-                            logger.warning(f"Photo URL returned non-image content-type: {ct}")
-            except Exception as e:
-                logger.warning(f"Failed to download photo for entity {entity_id}: {e}")
-
-        # 2. PDF (with photo if we have it)
-        candidate_name = candidate_data.get("full_name", "Кандидат")
-        pdf_bytes = generate_candidate_pdf(markdown, candidate_name, photo_bytes=photo_bytes)
-        logger.info(f"PDF generated for entity {entity_id}: {len(pdf_bytes)} bytes")
-
-        # 3. PDF → JPEG pages
-        jpeg_pages = pdf_to_jpeg(pdf_bytes, dpi=200)
-        logger.info(f"Converted to {len(jpeg_pages)} JPEG pages for entity {entity_id}")
-
-        # 4. Save to DB
-        async with AsyncSessionLocal() as db:
-            # Фото отдельным файлом — если его ещё не сохранила быстрая задача
-            # _download_candidate_photo_eager (она идёт раньше этой).
-            has_photo = (await db.execute(
-                select(EntityFile.id).where(
-                    EntityFile.entity_id == entity_id,
-                    EntityFile.mime_type.startswith("image/"),
-                ).limit(1)
-            )).scalar() is not None
-            if photo_bytes and photo_mime and not has_photo:
-                ext = {
-                    "image/jpeg": "jpg",
-                    "image/jpg": "jpg",
-                    "image/png": "png",
-                    "image/webp": "webp",
-                }.get(photo_mime, "jpg")
-                photo_file = EntityFile(
-                    entity_id=entity_id,
-                    org_id=org_id,
-                    file_type=EntityFileType.other,
-                    file_name=f"Фото_{candidate_name.replace(' ', '_')}.{ext}",
-                    file_path="",
-                    file_size=len(photo_bytes),
-                    mime_type=photo_mime,
-                    description="Фото кандидата (HH)",
-                    uploaded_by=user_id,
-                    file_data=photo_bytes,
-                )
-                db.add(photo_file)
-
-            # Save PDF
-            pdf_file = EntityFile(
-                entity_id=entity_id,
-                org_id=org_id,
-                file_type=EntityFileType.resume,
-                file_name=f"Профиль_{candidate_name.replace(' ', '_')}.pdf",
-                file_path="",
-                file_size=len(pdf_bytes),
-                mime_type="application/pdf",
-                description="AI-сгенерированный профиль кандидата",
-                uploaded_by=user_id,
-                file_data=pdf_bytes,
-            )
-            db.add(pdf_file)
-
-            # Save JPEG pages
-            for i, jpg_bytes in enumerate(jpeg_pages):
-                jpg_file = EntityFile(
-                    entity_id=entity_id,
-                    org_id=org_id,
-                    file_type=EntityFileType.resume,
-                    file_name=f"Профиль_{candidate_name.replace(' ', '_')}_стр{i+1}.jpg",
-                    file_path="",
-                    file_size=len(jpg_bytes),
-                    mime_type="image/jpeg",
-                    description=f"AI-профиль (стр. {i+1})",
-                    uploaded_by=user_id,
-                    file_data=jpg_bytes,
-                )
-                db.add(jpg_file)
-
-            await db.commit()
-            logger.info(
-                f"Resume files saved for entity {entity_id}: "
-                f"1 PDF + {len(jpeg_pages)} JPEGs"
-            )
-
-    except Exception as e:
-        logger.error(f"Resume generation failed for entity {entity_id}: {e}", exc_info=True)
 
 @router.get("/vacancies")
 async def get_my_vacancies_for_extension(

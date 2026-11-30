@@ -1,8 +1,7 @@
-"""«Отказ» или «Мы уволили» / «Сам уволился» — по истории человека (27.11.2026).
+"""«Отказ» и «Мы уволили» / «Сам уволился» (services/exit_status.py).
 
-Мария: в истории есть «Практика» или «Перешёл в отдел» — доступны только
-«Мы уволили» и «Сам уволился»; иначе — только «Отказ». Сервер проверяет это
-сам (services/exit_status.py), доска «Штат» считает по статусам базы.
+«Отказ» — всем (владелец, 30.11.2026); «Мы уволили» / «Сам уволился» — только
+тем, кто был на практике или в отделе. Доска «Штат» — по статусам базы.
 """
 from datetime import datetime
 
@@ -15,7 +14,7 @@ from api.models.database import (
 )
 from api.services.auth import create_access_token
 from api.services.departed_rejected_sync import SYNC_MARK, relabel_departed_rejected_once
-from api.services.exit_status import NEED_DEPARTURE, NEED_REJECTION
+from api.services.exit_status import NEED_REJECTION
 
 
 def _h(u):
@@ -58,22 +57,20 @@ async def test_not_worked_only_rejection(client, db_session, organization, admin
 
 
 @pytest.mark.asyncio
-async def test_worked_only_departure(client, db_session, organization, admin_user, org_owner):
+async def test_worked_rejection_and_departure(client, db_session, organization, admin_user, org_owner):
+    """30.11.2026 (владелец): «Отказ» доступен и тому, кто был на практике, —
+    рекрутёры отказывают и на практике. Увольнение — тоже доступно."""
     eid, app_id = await _setup(db_session, organization, admin_user, EntityStatus.screening,
                                worked=True, app_stage=ApplicationStage.screening)
     headers = _h(admin_user)
     card = (await client.get(f"/api/entities/{eid}", headers=headers)).json()
     assert card["worked_here"] is True
 
-    # «Отказ» не проходит ни через карточку, ни через воронку.
-    r = await client.patch(f"/api/candidates/{eid}/status",
-                           json={"status": "rejected", "comment": "x"}, headers=headers)
-    assert r.status_code == 400 and r.json()["detail"] == NEED_DEPARTURE
     r = await client.put(f"/api/vacancies/applications/{app_id}",
-                         json={"stage": "rejected", "comment": "x", "expected_entity_id": eid},
+                         json={"stage": "rejected", "comment": "не прошёл практику", "expected_entity_id": eid},
                          headers=headers)
-    assert r.status_code == 400 and r.json()["detail"] == NEED_DEPARTURE
-    # «Сам уволился» — проходит и закрывает заявку «Отказом».
+    assert r.status_code == 200, r.text
+    # «Сам уволился» — тоже проходит.
     r = await client.patch(f"/api/candidates/{eid}/status",
                            json={"status": "quit", "comment": "принял другой оффер"}, headers=headers)
     assert r.status_code == 200, r.text

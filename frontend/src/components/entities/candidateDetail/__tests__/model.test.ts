@@ -6,6 +6,8 @@ import {
   trimTrailingEmptyHtml,
   buildListRowStages,
   exitStageOptions,
+  isAiResumeFile,
+  originalResumeFile,
   nextStageStatus,
   cardMatchesMentor,
   countPracticeMentors,
@@ -167,9 +169,9 @@ describe("buildResumeSources", () => {
     expect(buildResumeSources([], {})).toEqual([]);
     expect(buildResumeSources([], undefined)).toEqual([]);
   });
-  it("parsed source from extra_data.resume_demo (single) and resume_demos (array)", () => {
-    expect(buildResumeSources([], { resume_demo: { title: "x" } })).toEqual([{ kind: "parsed" }]);
-    expect(buildResumeSources([], { resume_demos: [{ title: "x" }] })).toEqual([{ kind: "parsed" }]);
+  it("ИИ-разбор (resume_demo/resume_demos) больше не источник — Мария, 30.11.2026", () => {
+    expect(buildResumeSources([], { resume_demo: { title: "x" } })).toEqual([]);
+    expect(buildResumeSources([], { resume_demos: [{ title: "x" }] })).toEqual([]);
   });
   it("one pdf source per résumé PDF, newest first", () => {
     const f1 = file({ id: 1, mime_type: "application/pdf", created_at: "2026-01-01T00:00:00Z" });
@@ -180,10 +182,9 @@ describe("buildResumeSources", () => {
       { kind: "pdf", file: f1 },
     ]);
   });
-  it("parsed + pdf together", () => {
+  it("ИИ-разбор рядом с PDF — только PDF", () => {
     const f1 = file({ id: 1, mime_type: "application/pdf" });
     expect(buildResumeSources([f1], { resume_demo: { title: "x" } })).toEqual([
-      { kind: "parsed" },
       { kind: "pdf", file: f1 },
     ]);
   });
@@ -191,11 +192,11 @@ describe("buildResumeSources", () => {
     const img = file({ id: 3, mime_type: "image/jpeg" });
     expect(buildResumeSources([img], {})).toEqual([{ kind: "images" }]);
   });
-  it("images suppressed when a pdf or parsed exists", () => {
+  it("images suppressed when a pdf exists", () => {
     const img = file({ id: 3, mime_type: "image/jpeg" });
     const pdf = file({ id: 1, mime_type: "application/pdf" });
     expect(buildResumeSources([img, pdf], {})).toEqual([{ kind: "pdf", file: pdf }]);
-    expect(buildResumeSources([img], { resume_demo: { title: "x" } })).toEqual([{ kind: "parsed" }]);
+    expect(buildResumeSources([img], { resume_demo: { title: "x" } })).toEqual([{ kind: "images" }]);
   });
   it("ignores files whose file_type is not 'resume'", () => {
     const other = file({ id: 9, mime_type: "application/pdf", file_type: "document" });
@@ -927,9 +928,9 @@ describe('buildListRowStages — «Отказ» от увольнения', () =
   });
 });
 
-// Мария, 27.11.2026: была практика или отдел — только «Мы уволили» / «Сам
-// уволился»; не было — только «Отказ».
-describe('exitStageOptions — «Отказ» или увольнение', () => {
+// «Отказ» — всем (владелец, 30.11.2026), «Мы уволили» / «Сам уволился» —
+// только тем, кто был на практике или в отделе.
+describe('exitStageOptions — «Отказ» и увольнение', () => {
   const base = [
     { status: 'screening', label: 'Выполняют ТЗ' },
     { status: 'probation', label: 'Практика' },
@@ -940,18 +941,38 @@ describe('exitStageOptions — «Отказ» или увольнение', () =
   ];
   const keys = (o: Array<{ status: string }>) => o.map((x) => x.status);
 
-  it('работал — без «Отказа», с увольнением', () => {
-    expect(keys(exitStageOptions(base, true, 'screening'))).toEqual(['screening', 'probation', 'dismissed', 'quit', 'reserve']);
+  it('работал — и «Отказ», и увольнение', () => {
+    expect(keys(exitStageOptions(base, true, 'probation'))).toEqual(['screening', 'probation', 'rejected', 'dismissed', 'quit', 'reserve']);
   });
-  it('не работал — без увольнения', () => {
+  it('не работал — «Отказ» без увольнения', () => {
     expect(keys(exitStageOptions(base, false, 'screening'))).toEqual(['screening', 'probation', 'rejected', 'reserve']);
   });
-  it('этапы воронки: увольнение встаёт на место «Отказа»', () => {
-    const funnel = [{ status: 'probation', label: 'Практика' }, { status: 'transferred', label: 'Перешёл в отдел' }, { status: 'rejected', label: 'Отказ' }];
-    expect(exitStageOptions(funnel, true, 'transferred').map((o) => o.label)).toEqual(['Практика', 'Перешёл в отдел', 'Мы уволили', 'Сам уволился']);
+  it('этапы воронки: увольнение встаёт сразу за «Отказом»', () => {
+    const funnel = [{ status: 'probation', label: 'Практика' }, { status: 'transferred', label: 'Перешёл в отдел' }, { status: 'rejected', label: 'Отказ' }, { status: 'reserve', label: 'Резерв' }];
+    expect(exitStageOptions(funnel, true, 'probation').map((o) => o.label)).toEqual(['Практика', 'Перешёл в отдел', 'Отказ', 'Мы уволили', 'Сам уволился', 'Резерв']);
   });
   it('карточка ещё грузится: по текущему этапу, иначе список как есть', () => {
-    expect(keys(exitStageOptions(base, undefined, 'probation'))).not.toContain('rejected');
+    expect(keys(exitStageOptions(base, undefined, 'probation'))).toContain('rejected');
     expect(exitStageOptions(base, undefined, 'screening')).toBe(base);
+  });
+});
+
+// 30.11.2026: новые ИИ-резюме не делаются, старые остаются и показываются;
+// «Скачать оригинал» — исходный файл, а не нарезанные страницы и не ИИ.
+describe('ИИ-резюме и оригинал', () => {
+  const f = (o: Partial<EntityFile>) =>
+    ({ id: 1, file_type: 'resume', file_name: 'x', mime_type: 'application/pdf', file_size: 1, created_at: '2026-11-30T10:00:00', description: null, ...o }) as EntityFile;
+  const ai = f({ id: 1, file_name: 'Профиль_Иван.pdf', description: 'AI-сгенерированный профиль кандидата' });
+  const aiPage = f({ id: 2, file_name: 'Профиль_Иван_стр1.jpg', mime_type: 'image/jpeg', description: 'AI-профиль (стр. 1)' });
+  const docx = f({ id: 3, file_name: 'Резюме.docx', mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', created_at: '2026-11-30T09:00:00' });
+  const page = f({ id: 4, file_name: 'Резюме стр. 1.jpg', mime_type: 'image/jpeg', description: 'Автоконвертация из PDF (стр. 1)' });
+
+  it('старое ИИ-резюме по-прежнему показывается', () => {
+    expect(isAiResumeFile(ai) && isAiResumeFile(aiPage)).toBe(true);
+    expect(buildResumeSources([ai, aiPage], {})).toEqual([{ kind: 'pdf', file: ai }]);
+  });
+  it('«Скачать оригинал» — исходный файл, а не нарезанные страницы и не ИИ', () => {
+    expect(originalResumeFile([ai, aiPage, page, docx])?.id).toBe(3);
+    expect(originalResumeFile([ai, aiPage])).toBeUndefined();
   });
 });
