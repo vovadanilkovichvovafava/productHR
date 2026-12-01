@@ -611,6 +611,40 @@ def _add_months(d: date, months: int) -> date:
     return date(year, month, min(d.day, last))
 
 
+# Вехи от даты выхода в отдел: поле в PATCH → (наш ключ, ключ ClickUp, дней, месяцев).
+MILESTONES = {
+    "w2": (_K_W2, _CF_W2, 14, 0),
+    "m1": (_K_M1, None, 0, 1),
+    "m3": (_K_M3, _CF_M3, 0, 3),
+    "y1": (_K_Y1, _CF_Y1, 0, 12),
+}
+
+
+def _milestone_from(start: date, days: int, months: int) -> date:
+    return (start + timedelta(days=days)) if days else _add_months(start, months)
+
+
+def _follow_new_start(ex: Dict[str, Any], old_start: Optional[date], skip=()) -> List[str]:
+    """Сменили «Выход в отдел» — вехи, совпадающие с расчётом от ПРЕЖНЕЙ даты,
+    снова считаются сами (Эльвира, 01.12.2026: «меняю дату старта, а 2 недели и
+    3 мес остаются от сегодняшнего дня, всё пересчитываю руками»). Такая дата —
+    это прежний автоматический расчёт, сохранённый как ручной; вписанную руками
+    другую дату (продлили испытательный) не трогаем. Возвращает снятые поля."""
+    if not old_start:
+        return []
+    dropped = []
+    for field, (key, cf, days, months) in MILESTONES.items():
+        if field in skip:
+            continue
+        stored = _parse_date(_pick(ex, key, cf) if cf else ex.get(key))
+        if stored and stored == _milestone_from(old_start, days, months):
+            ex.pop(key, None)
+            if cf and ex.get(cf):
+                ex[cf] = ""  # иначе дата из ClickUp перебила бы расчёт
+            dropped.append(field)
+    return dropped
+
+
 def _parse_date(value: Any) -> Optional[date]:
     if not value:
         return None
@@ -3046,6 +3080,7 @@ async def update_row(
             ex.pop(k, None)
         touched_extra = True
         logger.info("BOARD_MENTOR set: entity=%s mentor=%r by user %s", entity.id, mentor or "-", current_user.id)
+    old_dept_start = _parse_date(_pick(ex, _K_DEPT_START, _CF_DEPT_START))
     for field, key in extra_map.items():
         if field not in payload:
             continue
@@ -3063,6 +3098,16 @@ async def update_row(
             else:
                 store[key] = str(value).strip()
         touched_extra = True
+
+    if "department_start_date" in payload:
+        new_dept_start = _parse_date(_pick(ex, _K_DEPT_START, _CF_DEPT_START))
+        if new_dept_start != old_dept_start:
+            dropped = _follow_new_start(ex, old_dept_start, skip=set(MILESTONES) & set(payload))
+            if dropped:
+                logger.info(
+                    "BOARD_MILESTONES follow: entity=%s start %s → %s, пересчитаны %s by user %s",
+                    entity.id, old_dept_start, new_dept_start, ",".join(dropped), current_user.id,
+                )
 
     # Метка «HR: Имя» в карточке — пересобираем по итоговому списку (он мог
     # приехать и списком, и старым одиночным полем через extra_map выше).

@@ -2825,7 +2825,13 @@ function ReasonCell({
 function DateCell({
   value, onSave, auto,
 }: { value: string | null; onSave: (v: string | null) => void; auto?: boolean }) {
-  const [editing, setEditing] = useState(false);
+  // Значение, с которым ячейку открыли. Сравниваем с ним, а не с текущим:
+  // автодата вехи пересчитывается, пока ячейка открыта (сменили «Выход в
+  // отдел»), и уход с ячейки записывал прежний расчёт как ручную дату — она
+  // переставала следовать за стартом (Эльвира, 01.12.2026, журнал: «2 недели
+  // = 15.12» через секунду после смены старта на 03.12).
+  const [opened, setOpened] = useState<string | null>(null);
+  const editing = opened !== null;
 
   if (editing) {
     return (
@@ -2833,13 +2839,13 @@ function DateCell({
         autoFocus
         type="date"
         className="hf-statuses-cell-input"
-        defaultValue={value || ""}
+        defaultValue={opened}
         onBlur={(e) => {
-          setEditing(false);
+          setOpened(null);
           const next = e.target.value || null;
-          if (next !== value) onSave(next);
+          if (next !== (opened || null)) onSave(next);
         }}
-        onKeyDown={(e) => { if (e.key === "Escape") setEditing(false); }}
+        onKeyDown={(e) => { if (e.key === "Escape") setOpened(null); }}
       />
     );
   }
@@ -2847,7 +2853,7 @@ function DateCell({
   return (
     <button
       className={clsx("hf-statuses-cell-btn", auto && value && "hf-statuses-cell-auto")}
-      onClick={() => setEditing(true)}
+      onClick={() => setOpened(value || "")}
       title={auto && value ? "Посчитано от даты выхода в отдел — нажми, чтобы задать вручную" : ""}
     >
       {value ? fmtShort(value) : <span className="hf-statuses-cell-placeholder">—</span>}
