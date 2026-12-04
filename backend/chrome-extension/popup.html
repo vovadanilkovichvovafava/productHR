@@ -124,8 +124,12 @@
 </head>
 <body>
   <div class="header">
-    <div class="logo">E</div>
-    <h1>Enceladus</h1>
+    <!-- Название и знак — Staffwise (04.12.2026): у рекрутёров в Chrome стояло и
+         старое «Enceladus Magic Button» с тем же заголовком и иконкой, и
+         кандидаты уходили в старую базу Энцеладуса. Двойной клик по знаку
+         показывает поле «Сервер» (локальная разработка). -->
+    <div class="logo" id="brandLogo" title="Staffwise">S</div>
+    <h1>Staffwise</h1>
     <span class="who" id="whoAmI"></span>
   </div>
 
@@ -135,7 +139,7 @@
 
     <!-- Вход -->
     <div class="login-form" id="loginForm">
-      <div class="field">
+      <div class="field" id="serverField" style="display:none;">
         <label>Сервер</label>
         <input type="text" id="serverUrl" placeholder="https://staffwise.club" />
       </div>

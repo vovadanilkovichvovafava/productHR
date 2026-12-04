@@ -47,7 +47,7 @@ async def download_extension(
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for file_path in sorted(EXTENSION_DIR.rglob("*")):
             if file_path.is_file() and not file_path.name.startswith("."):
-                arcname = f"enceladus-magic-button/{file_path.relative_to(EXTENSION_DIR)}"
+                arcname = f"staffwise-magic-button/{file_path.relative_to(EXTENSION_DIR)}"
                 zf.write(file_path, arcname)
 
     buf.seek(0)
@@ -55,6 +55,6 @@ async def download_extension(
         buf,
         media_type="application/zip",
         headers={
-            "Content-Disposition": "attachment; filename=enceladus-magic-button.zip",
+            "Content-Disposition": "attachment; filename=staffwise-magic-button.zip",
         },
     )

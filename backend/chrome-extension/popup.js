@@ -51,6 +51,15 @@ document.addEventListener('DOMContentLoaded', async () => {
   refreshToken = stored.refreshToken || '';
 
   document.getElementById('serverUrl').value = serverUrl;
+  // Поле «Сервер» рекрутёру не показываем: адрес один, а на скрине со старым
+  // расширением человек видел «enceladus-7oylzk.saturn.ac» и не понимал, куда
+  // входит (04.12.2026). Видно только при локальной разработке; двойной клик
+  // по знаку в шапке открывает его, чтобы вписать localhost.
+  const serverField = document.getElementById('serverField');
+  if (serverField && isLocalDev) serverField.style.display = '';
+  document.getElementById('brandLogo')?.addEventListener('dblclick', () => {
+    if (serverField) serverField.style.display = '';
+  });
 
   // Восстановление сессии живёт в background.js: он обновит свой токен либо
   // подхватит веб-сессию через chrome.cookies. Прежний вариант — fetch с

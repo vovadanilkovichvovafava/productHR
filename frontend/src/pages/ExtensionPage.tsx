@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { motion } from 'framer-motion';
-import { Download, Chrome, Puzzle, FolderOpen, ToggleRight, CheckCircle2, ExternalLink } from 'lucide-react';
+import { Download, Chrome, Puzzle, FolderOpen, ToggleRight, CheckCircle2, ExternalLink, AlertTriangle } from 'lucide-react';
 import toast from 'react-hot-toast';
 
 const STEPS = [
@@ -27,7 +27,7 @@ const STEPS = [
   {
     icon: Puzzle,
     title: 'Загрузите распакованное',
-    desc: 'Нажмите "Загрузить распакованное расширение" и выберите папку enceladus-magic-button.',
+    desc: 'Нажмите "Загрузить распакованное расширение" и выберите папку staffwise-magic-button.',
   },
   {
     icon: CheckCircle2,
@@ -53,7 +53,7 @@ export default function ExtensionPage() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'enceladus-magic-button.zip';
+      a.download = 'staffwise-magic-button.zip';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -80,7 +80,7 @@ export default function ExtensionPage() {
         </div>
         <h1 className="text-2xl font-bold text-white">Волшебная кнопка</h1>
         <p className="text-white/50 text-sm max-w-md mx-auto">
-          Chrome-расширение для добавления кандидатов с hh.ru, Habr Career и LinkedIn прямо в Enceladus одним кликом.
+          Chrome-расширение для добавления кандидатов с hh.ru, Habr Career и LinkedIn прямо в Staffwise одним кликом.
         </p>
       </motion.div>
 
@@ -99,6 +99,26 @@ export default function ExtensionPage() {
           <Download className={`w-5 h-5 ${downloading ? 'animate-bounce' : ''}`} />
           {downloading ? 'Скачивание...' : 'Скачать расширение'}
         </button>
+      </motion.div>
+
+      {/* Старое расширение Энцеладуса (04.12.2026): у рекрутёров в Chrome стояли
+          два расширения с одним названием «Enceladus Magic Button», и часть
+          кандидатов уходила в старую базу. */}
+      <motion.div
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ delay: 0.15 }}
+        className="flex items-start gap-3 bg-amber-500/10 border border-amber-500/30 rounded-2xl p-4"
+      >
+        <AlertTriangle className="w-5 h-5 text-amber-400 flex-shrink-0 mt-0.5" />
+        <div className="text-sm text-white/80 space-y-1">
+          <div className="font-medium text-white">Стоит старое «Enceladus Magic Button»? Удалите его</div>
+          <div className="text-white/60">
+            Оно с фиолетовой иконкой и добавляет кандидатов в старую базу Энцеладуса, в Staffwise они не попадут.
+            Откройте chrome://extensions, нажмите «Удалить» у «Enceladus Magic Button» и оставьте одно
+            «Staffwise Magic Button» с чёрно-белым знаком.
+          </div>
+        </div>
       </motion.div>
 
       {/* Install steps */}
