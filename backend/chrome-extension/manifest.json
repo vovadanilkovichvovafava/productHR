@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Staffwise Magic Button",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "description": "Добавляйте кандидатов в Staffwise одним кликом",
   "permissions": ["activeTab", "storage", "scripting", "cookies", "alarms"],
   "host_permissions": [
@@ -28,6 +28,16 @@
     {
       "matches": ["https://hh.ru/resume/*", "https://*.hh.ru/resume/*", "https://rabota.by/resume/*", "https://*.rabota.by/resume/*"],
       "js": ["content/common.js", "content/known.js", "content/hh.js"]
+    },
+    {
+      "matches": [
+        "https://hh.ru/search/resume*", "https://*.hh.ru/search/resume*",
+        "https://hh.ru/employer/vacancyresponses*", "https://*.hh.ru/employer/vacancyresponses*",
+        "https://rabota.by/search/resume*", "https://*.rabota.by/search/resume*",
+        "https://rabota.by/employer/vacancyresponses*", "https://*.rabota.by/employer/vacancyresponses*"
+      ],
+      "js": ["content/hh-list.js"],
+      "run_at": "document_start"
     },
     {
       "matches": ["https://career.habr.com/*/profile", "https://career.habr.com/*"],

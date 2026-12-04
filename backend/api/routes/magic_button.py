@@ -323,16 +323,22 @@ async def known_candidate(
     if not org:
         raise HTTPException(400, "User not in organization")
 
+    from ..services.auth import has_hr_segment
     from ..services.similarity import build_dup_keys, find_duplicate_matches
-    from ..services.hr_stages import STATUS_LABELS, stage_label
-    from ..services.prior_rejection import rejections_by_entity, sort_key, summary
-    from ..services.vacancy_scope import get_scope_vacancy_ids
+    from ..services.vacancy_scope import entity_in_scope, get_scope_vacancy_ids
 
+    # Сотрудник без HR-раздела кандидатов не видит — и здесь тоже.
+    if not await has_hr_segment(current_user, org.id, db):
+        return {"known": False}
     keys = build_dup_keys(
         name=data.full_name, email=data.email, phone=data.phone,
         telegram=data.telegram, source_url=data.source_url,
     )
     sure = [m for m in await find_duplicate_matches(db, org.id, keys) if _is_sure_match(m)]
+    scope = await get_scope_vacancy_ids(current_user, db)
+    if scope is not None:
+        # Человек вне скоупа (чужая воронка) — для него «не был»: сам факт тоже информация.
+        sure = [m for m in sure if await entity_in_scope(m.entity_id, scope, db)]
     if not sure:
         return {"known": False}
     # Живая карточка главнее архивной: по ней видно, что с человеком сейчас.
@@ -341,7 +347,29 @@ async def known_candidate(
     if entity is None:
         return {"known": False}
 
-    scope = await get_scope_vacancy_ids(current_user, db)
+    used = _sure_fields(match)
+    logger.info(
+        f"KNOWN_CANDIDATE user={current_user.id} entity={entity.id} "
+        f"archived={match.is_archived} via={','.join(sorted(used))}"
+    )
+    return {
+        "known": True,
+        "candidate": await _known_view(
+            db, entity, archived=match.is_archived,
+            reasons=[label for field, label in _KNOWN_REASONS.items() if field in used],
+            person_ids=[m.entity_id for m in sure], scope=scope,
+        ),
+    }
+
+
+async def _known_view(db, entity: Entity, *, archived: bool, reasons: list,
+                      person_ids: list, scope) -> dict:
+    """«Что с ним было» — для окна на странице резюме: воронки с этапом, датой и рекрутёром (со скоупом), последний отказ
+    среди всех карточек этого человека, кто и когда добавил."""
+    from ..services.hr_stages import STATUS_LABELS, stage_label
+    from ..services.prior_rejection import rejections_by_entity, sort_key, summary
+    from ..services.vacancy_scope import application_scope_filter
+
     owner = func.coalesce(VacancyApplication.created_by, Vacancy.created_by)
     q = (
         select(VacancyApplication, Vacancy.title, User.name)
@@ -350,47 +378,81 @@ async def known_candidate(
         .where(VacancyApplication.entity_id == entity.id, Vacancy.deleted_at.is_(None))
         .order_by(func.coalesce(VacancyApplication.last_stage_change_at, VacancyApplication.applied_at).desc())
     )
-    if scope is not None:
-        q = q.where(VacancyApplication.vacancy_id.in_(scope))
+    cond = application_scope_filter(scope)
+    if cond is not None:
+        q = q.where(cond)
     applications = []
     for app, title, recruiter in (await db.execute(q)).all():
         key = app.stage.value if app.stage else "applied"
+        when = app.last_stage_change_at or app.applied_at
         applications.append({
             "vacancy_title": title,
             "stage": stage_label(key),
             "stage_key": key,
             "recruiter_name": recruiter,
-            "date": (app.last_stage_change_at or app.applied_at).isoformat()
-            if (app.last_stage_change_at or app.applied_at) else None,
+            "date": when.isoformat() if when else None,
         })
 
-    rej = await rejections_by_entity(db, [m.entity_id for m in sure], scope_ids=scope)
+    rej = await rejections_by_entity(db, person_ids, scope_ids=scope)
     prior = summary(sorted((r for lst in rej.values() for r in lst), key=sort_key, reverse=True))
     added_by = (await db.get(User, entity.created_by)) if entity.created_by else None
     status_key = entity.status.value if entity.status else "new"
-    used = _sure_fields(match)
-    reasons = [label for field, label in _KNOWN_REASONS.items() if field in used]
-
-    logger.info(
-        f"KNOWN_CANDIDATE user={current_user.id} entity={entity.id} "
-        f"archived={match.is_archived} via={','.join(sorted(used))}"
-    )
     return {
-        "known": True,
-        "candidate": {
-            "entity_id": entity.id,
-            "name": entity.name,
-            "archived": bool(match.is_archived),
-            "status": STATUS_LABELS.get(status_key, status_key),
-            "status_key": status_key,
-            "added_at": entity.created_at.isoformat() if entity.created_at else None,
-            "added_by": added_by.name if added_by else None,
-            "reasons": reasons,
-            "applications": applications[:5],
-            "applications_total": len(applications),
-            "prior_rejection": prior,
-        },
+        "entity_id": entity.id,
+        "name": entity.name,
+        "archived": bool(archived),
+        "status": STATUS_LABELS.get(status_key, status_key),
+        "status_key": status_key,
+        "added_at": entity.created_at.isoformat() if entity.created_at else None,
+        "added_by": added_by.name if added_by else None,
+        "reasons": reasons,
+        "applications": applications[:5],
+        "applications_total": len(applications),
+        "prior_rejection": prior,
     }
+
+
+@router.get("/known-index")
+async def known_index(
+    request: Request,
+    fp: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Метки в выдаче hh (04.12.2026): список «кого мы уже знаем» целиком —
+    {номер резюме hh: [тон, текст метки]}. Расширение держит его у себя и
+    обновляет в фоне, поэтому метка рисуется ВМЕСТЕ со страницей выдачи, без
+    запроса на каждое открытие (`services/known_index.py`).
+
+    `fp` — отпечаток списка, который уже лежит у расширения: не поменялся —
+    ответ `{"same": true}` без самого списка. Только HR-раздел (сотруднику —
+    пусто), скоуп по воронкам и этапам соблюдается. GET — в журнал не пишется."""
+    from ..services.auth import has_hr_segment
+    from ..services.known_index import build_known_index, fingerprint
+    from ..services.vacancy_scope import get_scope_vacancy_ids
+
+    org = await get_user_org(current_user, db)
+    if not org:
+        raise HTTPException(400, "User not in organization")
+    if not await has_hr_segment(current_user, org.id, db):
+        return {"fp": "", "items": {}}
+    scope = await get_scope_vacancy_ids(current_user, db)
+    items = await build_known_index(db, org.id, scope)
+    stamp = fingerprint(items)
+    logger.info(f"KNOWN_INDEX user={current_user.id} size={len(items)} same={fp == stamp}")
+    if fp and fp == stamp:
+        return {"fp": stamp, "same": True}
+    # Список качается заново при любой смене этапа у знакомого кандидата, а
+    # сжатия ответов у бэкенда нет: подписи похожи друг на друга, gzip ужимает
+    # их в 6–8 раз. fetch расширения разжимает сам.
+    import gzip
+    import json as _json
+    from fastapi.responses import JSONResponse, Response
+    body = _json.dumps({"fp": stamp, "items": items}, ensure_ascii=False).encode()
+    if len(body) > 2048 and "gzip" in request.headers.get("accept-encoding", ""):
+        return Response(gzip.compress(body, 6), media_type="application/json",
+                        headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+    return JSONResponse({"fp": stamp, "items": items})
 
 
 @router.post("/parse")

@@ -276,6 +276,57 @@ async function checkKnownCandidate(tabId, pageUrl, data) {
   }, () => void chrome.runtime.lastError);
 }
 
+// ---- Метки в выдаче hh (content/hh-list.js) ----
+// Список «кого мы знаем» ({номер резюме hh: [тон, текст метки]}) лежит в
+// chrome.storage заранее, и страница выдачи рисует метки из него, пока браузер
+// её строит. Запрос к серверу при открытии выдачи метки бы «проявлял» на
+// глазах у рекрутёра через полсекунды (владелец, 04.12.2026: так нельзя).
+// Обновляем в фоне: раз в 30 минут, при заходе на выдачу (если старше 2 минут),
+// сразу после «Добавить» и после входа. Вышел — список стираем.
+const KNOWN_INDEX_KEY = 'knownIndex';
+const KNOWN_INDEX_ALARM = 'known-index';
+const KNOWN_INDEX_FRESH_MS = 2 * 60 * 1000;
+let knownIndexInFlight = null;
+
+chrome.alarms.create(KNOWN_INDEX_ALARM, { periodInMinutes: 30 });
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === KNOWN_INDEX_ALARM) refreshKnownIndex();
+});
+chrome.runtime.onInstalled.addListener(() => refreshKnownIndex({ force: true }));
+chrome.runtime.onStartup.addListener(() => refreshKnownIndex({ force: true }));
+
+// Вход и выход. Смена токена при продлении сессии (был → стал) — не повод.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local' || !changes.authToken) return;
+  const { oldValue, newValue } = changes.authToken;
+  if (!newValue) chrome.storage.local.remove(KNOWN_INDEX_KEY);
+  else if (!oldValue) refreshKnownIndex({ force: true });
+});
+
+function refreshKnownIndex({ force = false } = {}) {
+  if (knownIndexInFlight) return knownIndexInFlight;
+  knownIndexInFlight = (async () => {
+    const s = await chrome.storage.local.get([KNOWN_INDEX_KEY, 'authToken']);
+    const cur = s[KNOWN_INDEX_KEY];
+    if (!force && cur && Date.now() - (cur.at || 0) < KNOWN_INDEX_FRESH_MS) return;
+    // Нет своего токена — пробуем веб-сессию; не вошёл нигде — меток нет.
+    if (!s.authToken && (await ensureFreshToken()) !== 'refreshed') return;
+    const { serverUrl } = await readAuth();
+    const fp = cur && cur.server === serverUrl ? cur.fp : '';
+    const resp = await authedRequest(
+      serverUrl + '/api/magic-button/known-index' + (fp ? '?fp=' + encodeURIComponent(fp) : ''), 'GET');
+    if (!resp.success || !resp.data) return;  // сеть подвела — остаётся прежний список
+    if (resp.data.same && cur) {
+      await chrome.storage.local.set({ [KNOWN_INDEX_KEY]: Object.assign({}, cur, { at: Date.now() }) });
+    } else if (resp.data.items) {
+      await chrome.storage.local.set({
+        [KNOWN_INDEX_KEY]: { fp: resp.data.fp || '', at: Date.now(), server: serverUrl, items: resp.data.items },
+      });
+    }
+  })().catch(() => {}).finally(() => { knownIndexInFlight = null; });
+  return knownIndexInFlight;
+}
+
 // Handle messages from content scripts and popup
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'PARSE_RESULT') {
@@ -376,10 +427,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === 'KNOWN_INDEX_TOUCH') {
+    refreshKnownIndex();
+    return false;
+  }
   if (message.type === 'API_REQUEST') {
     // Запрос идёт отсюда: у service worker нет CORS-ограничений попапа, и он
     // переживает закрытие попапа, поэтому обновление токена не теряется.
-    authedRequest(message.url, message.method, message.body).then(sendResponse);
+    authedRequest(message.url, message.method, message.body).then((resp) => {
+      sendResponse(resp);
+      // Добавили кандидата — пусть вернувшись в выдачу, рекрутёр сразу увидит метку.
+      if (resp && resp.success && /\/api\/magic-button\/parse$/.test(message.url || '')) {
+        refreshKnownIndex({ force: true });
+      }
+    });
     return true;
   }
 });

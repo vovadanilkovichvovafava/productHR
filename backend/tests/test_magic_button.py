@@ -272,3 +272,109 @@ async def test_known_candidate_namesake_with_same_mailbox_name(client, db_sessio
     assert r.json() == {"known": False}
     r = await client.post("/api/magic-button/check-duplicate", headers=H, json=payload)
     assert r.json()["is_duplicate"] is True
+
+
+async def test_known_index_labels_resumes_by_hh_number(client, db_session, organization, admin_user, funnel):
+    """Метки в выдаче hh: список «кого знаем» по номеру резюме (ссылка с любого
+    поддомена и с параметрами), готовая подпись от сервера, отпечаток, GET — не
+    в журнале."""
+    from api.services.audit import should_audit
+    now = datetime.utcnow()
+    rej = Entity(org_id=organization.id, name="Смирнова Анна", type=EntityType.candidate,
+                 status=EntityStatus.rejected, created_by=admin_user.id,
+                 extra_data={"source_url": "https://almetyevsk.hh.ru/resume/278EF80E00051f52b80039ed1f446c4f45616d?hhtmFrom=chat"})
+    live = Entity(org_id=organization.id, name="Петров Пётр", type=EntityType.candidate,
+                  status=EntityStatus.practice, created_by=admin_user.id,
+                  extra_data={"source_url": "https://hh.ru/resume/f04036e700050b310d0039ed1f494255715735"})
+    nohh = Entity(org_id=organization.id, name="Иванов Иван", type=EntityType.candidate,
+                  status=EntityStatus.new, created_by=admin_user.id,
+                  extra_data={"source_url": "https://career.habr.com/ivanov"})
+    db_session.add_all([rej, live, nohh])
+    await db_session.commit()
+    for e, stage in ((rej, ApplicationStage.rejected), (live, ApplicationStage.phone_screen)):
+        db_session.add(VacancyApplication(
+            vacancy_id=funnel, entity_id=e.id, stage=stage, stage_order=1,
+            applied_at=now, last_stage_change_at=now, updated_at=now, created_by=admin_user.id,
+        ))
+    await db_session.commit()
+
+    r = await client.get("/api/magic-button/known-index", headers=_h(admin_user))
+    assert r.status_code == 200, r.text
+    body = r.json()
+    items = body["items"]
+    assert set(items) == {"278ef80e00051f52b80039ed1f446c4f45616d", "f04036e700050b310d0039ed1f494255715735"}
+    tone, text = items["278ef80e00051f52b80039ed1f446c4f45616d"]
+    assert tone == "off" and text.startswith("Был отказ ") and "«Трафик»" in text
+    tone, text = items["f04036e700050b310d0039ed1f494255715735"]
+    assert tone == "live" and text.startswith("Сейчас у нас · ")
+
+    # Большой список уходит сжатым (httpx разжимает сам, как и fetch расширения).
+    async def many(db, org_id, scope):
+        return {f"{i:020x}": ["was", "Уже был(а) у нас · Отказ"] for i in range(200)}
+    import api.services.known_index as ki
+    orig = ki.build_known_index
+    ki.build_known_index = many
+    try:
+        big = await client.get("/api/magic-button/known-index", headers={**_h(admin_user), "Accept-Encoding": "gzip"})
+    finally:
+        ki.build_known_index = orig
+    assert big.headers.get("content-encoding") == "gzip" and len(big.json()["items"]) == 200
+
+    # Список не менялся — заново его не отдаём.
+    again = (await client.get(f"/api/magic-button/known-index?fp={body['fp']}", headers=_h(admin_user))).json()
+    assert again == {"fp": body["fp"], "same": True}
+    assert should_audit("GET", "/api/magic-button/known-index") is False
+
+
+async def test_known_index_respects_hr_segment_and_scope(client, db_session, organization, admin_user,
+                                                         funnel, second_user, org_member, regular_user, org_admin):
+    """Сотрудник без HR-раздела не получает ничего; человек со скоупом по воронке
+    не видит кандидата из чужой воронки (ни метки, ни факта «был у нас»)."""
+    now = datetime.utcnow()
+    other = Vacancy(org_id=organization.id, created_by=admin_user.id, title="Продажи",
+                    status=VacancyStatus.open, created_at=now, updated_at=now)
+    db_session.add(other)
+    await db_session.commit()
+    mine = Entity(org_id=organization.id, name="А", type=EntityType.candidate, status=EntityStatus.new,
+                  created_by=admin_user.id, extra_data={"source_url": "https://hh.ru/resume/aaaaaaaaaaaaaaaaaaaa"})
+    alien = Entity(org_id=organization.id, name="Б", type=EntityType.candidate, status=EntityStatus.new,
+                   created_by=admin_user.id, extra_data={"source_url": "https://hh.ru/resume/bbbbbbbbbbbbbbbbbbbb"})
+    db_session.add_all([mine, alien])
+    await db_session.commit()
+    for e, v in ((mine, funnel), (alien, other.id)):
+        db_session.add(VacancyApplication(
+            vacancy_id=v, entity_id=e.id, stage=ApplicationStage.applied, stage_order=1,
+            applied_at=now, last_stage_change_at=now, updated_at=now, created_by=admin_user.id,
+        ))
+    org_admin.scope_vacancy_ids = [funnel]
+    await db_session.commit()
+
+    r = await client.get("/api/magic-button/known-index", headers=_h(second_user))
+    assert r.status_code == 200 and r.json()["items"] == {}
+
+    items = (await client.get("/api/magic-button/known-index", headers=_h(regular_user))).json()["items"]
+    assert set(items) == {"aaaaaaaaaaaaaaaaaaaa"}
+    assert items["aaaaaaaaaaaaaaaaaaaa"][0] == "live"
+
+    # То же правило у окна на странице резюме.
+    for user, url, known in ((regular_user, "https://hh.ru/resume/bbbbbbbbbbbbbbbbbbbb", False),
+                             (regular_user, "https://hh.ru/resume/aaaaaaaaaaaaaaaaaaaa", True),
+                             (second_user, "https://hh.ru/resume/aaaaaaaaaaaaaaaaaaaa", False)):
+        r = await client.post("/api/magic-button/known-candidate", headers=_h(user),
+                              json={"full_name": "", "source_url": url})
+        assert r.status_code == 200 and r.json()["known"] is known, (user.id, url, r.text)
+
+
+def test_known_index_label_texts():
+    from api.services.known_index import label_for, ru_short_date
+    today = datetime(2026, 12, 4)
+    assert ru_short_date("2026-10-12T08:41:00", today) == "12 окт."
+    assert ru_short_date("2025-03-12T22:30:00", today) == "13 мар. 2025 г."  # МСК — уже 13-е
+    assert label_for(apps=[], rejection={"kind": "no_show", "date": "2025-03-12T10:00:00",
+                                         "vacancy_title": "Таргетолог", "recruiter_name": "Настя"},
+                     status="Отказ", archived=False, today=today) == (
+        "off", "Не пришёл(а) 12 мар. 2025 г. · «Таргетолог» · Настя")
+    assert label_for(apps=[{"stage_key": "rejected", "stage": "Отказ", "recruiter_name": "Мария"}],
+                     rejection=None, status="Резерв", archived=False) == ("was", "Уже был(а) у нас · Резерв")
+    assert label_for(apps=[], rejection=None, status="Новый", archived=True) == ("was", "Уже был(а) у нас")
+
