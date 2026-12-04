@@ -1022,6 +1022,18 @@ if (refreshBtn) {
 }
 
 // Logout
+// Галочка окна «Уже был(а) у нас» (content/known.js). Ключ — «выключено», чтобы
+// у всех, кто ничего не трогал, окно было включено.
+(function initKnownAlertsToggle() {
+  const box = document.getElementById('knownAlertsToggle');
+  if (!box) return;
+  chrome.storage.local.get('knownAlertsOff', (s) => { box.checked = !s.knownAlertsOff; });
+  box.addEventListener('change', () => {
+    if (box.checked) chrome.storage.local.remove('knownAlertsOff');
+    else chrome.storage.local.set({ knownAlertsOff: true });
+  });
+})();
+
 document.getElementById('logoutLink').addEventListener('click', (e) => {
   e.preventDefault();
   chrome.storage.local.clear();

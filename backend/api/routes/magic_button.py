@@ -266,6 +266,133 @@ async def check_duplicate(
         prior_rejection=prior,
     )
 
+# Коротко, в строку «Совпало: ссылка на резюме · телефон» (окно маленькое).
+# Порядок — как в строке окна.
+_KNOWN_REASONS = {
+    "source": "ссылка на резюме", "name": "ФИО", "phone": "телефон",
+    "email": "почта", "telegram": "Telegram",
+}
+
+
+def _sure_fields(m) -> set:
+    """Признаки, по которым окно на странице резюме считает человека «точно
+    нашим». Строже красного уровня матчера:
+    - почта — только ПОЛНЫЙ адрес. Матчер засчитывает и совпадение до «@»
+      (сменил gmail на mail — тот же ящик), но у тёзок имя ящика часто из ФИО:
+      smirnova.anna@gmail.com и smirnova.anna@mail.ru — «ФИО + почта» на двух
+      разных людей;
+    - текст резюме и дата рождения не в счёт: анкеты по одному шаблону бывают у
+      разных людей (три разных «Никиты», resume_text_twin.py), а дату расширение
+      не шлёт."""
+    from ..services.similarity import strong_evidence_fields
+    if m.strength in ("soft", "text"):
+        return set()
+    fields = strong_evidence_fields(m.signals) & set(_KNOWN_REASONS)
+    if "email" in fields and not any(
+        s.field == "email" and s.left and s.left.strip().lower() == (s.right or "").strip().lower()
+        for s in m.signals
+    ):
+        fields.discard("email")
+    return fields
+
+
+def _is_sure_match(m) -> bool:
+    """«Точно он»: два признака личности или та же ссылка на резюме — это
+    буквально та же страница hh/Хабра/LinkedIn, ошибиться тут нельзя. Одна
+    почта, одно ФИО, мягкое совпадение — НЕ показываем: окно всплывает само,
+    ложная тревога на тёзке быстро приучит его закрывать не читая."""
+    fields = _sure_fields(m)
+    return "source" in fields or len(fields) >= 2
+
+
+@router.post("/known-candidate")
+async def known_candidate(
+    data: DuplicateCheckRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Окно «Уже был(а) у нас» (04.12.2026): расширение само спрашивает это при
+    открытии страницы резюме и показывает окно в правом верхнем углу, только если
+    человек у нас ТОЧНО был (`_is_sure_match`). Ответ — что с ним было: воронки с
+    этапами и рекрутёрами, последний отказ, кто и когда добавил.
+
+    Отдельная ручка, а не check-duplicate: та пишется в журнал действий
+    («Расширение: проверил дубли»), а здесь запрос уходит на КАЖДОЕ открытие
+    резюме без действия человека (в журнале не пишем, см. audit.SKIP_PATHS)."""
+    org = await get_user_org(current_user, db)
+    if not org:
+        raise HTTPException(400, "User not in organization")
+
+    from ..services.similarity import build_dup_keys, find_duplicate_matches
+    from ..services.hr_stages import STATUS_LABELS, stage_label
+    from ..services.prior_rejection import rejections_by_entity, sort_key, summary
+    from ..services.vacancy_scope import get_scope_vacancy_ids
+
+    keys = build_dup_keys(
+        name=data.full_name, email=data.email, phone=data.phone,
+        telegram=data.telegram, source_url=data.source_url,
+    )
+    sure = [m for m in await find_duplicate_matches(db, org.id, keys) if _is_sure_match(m)]
+    if not sure:
+        return {"known": False}
+    # Живая карточка главнее архивной: по ней видно, что с человеком сейчас.
+    match = next((m for m in sure if not m.is_archived), sure[0])
+    entity = await db.get(Entity, match.entity_id)
+    if entity is None:
+        return {"known": False}
+
+    scope = await get_scope_vacancy_ids(current_user, db)
+    owner = func.coalesce(VacancyApplication.created_by, Vacancy.created_by)
+    q = (
+        select(VacancyApplication, Vacancy.title, User.name)
+        .join(Vacancy, Vacancy.id == VacancyApplication.vacancy_id)
+        .outerjoin(User, User.id == owner)
+        .where(VacancyApplication.entity_id == entity.id, Vacancy.deleted_at.is_(None))
+        .order_by(func.coalesce(VacancyApplication.last_stage_change_at, VacancyApplication.applied_at).desc())
+    )
+    if scope is not None:
+        q = q.where(VacancyApplication.vacancy_id.in_(scope))
+    applications = []
+    for app, title, recruiter in (await db.execute(q)).all():
+        key = app.stage.value if app.stage else "applied"
+        applications.append({
+            "vacancy_title": title,
+            "stage": stage_label(key),
+            "stage_key": key,
+            "recruiter_name": recruiter,
+            "date": (app.last_stage_change_at or app.applied_at).isoformat()
+            if (app.last_stage_change_at or app.applied_at) else None,
+        })
+
+    rej = await rejections_by_entity(db, [m.entity_id for m in sure], scope_ids=scope)
+    prior = summary(sorted((r for lst in rej.values() for r in lst), key=sort_key, reverse=True))
+    added_by = (await db.get(User, entity.created_by)) if entity.created_by else None
+    status_key = entity.status.value if entity.status else "new"
+    used = _sure_fields(match)
+    reasons = [label for field, label in _KNOWN_REASONS.items() if field in used]
+
+    logger.info(
+        f"KNOWN_CANDIDATE user={current_user.id} entity={entity.id} "
+        f"archived={match.is_archived} via={','.join(sorted(used))}"
+    )
+    return {
+        "known": True,
+        "candidate": {
+            "entity_id": entity.id,
+            "name": entity.name,
+            "archived": bool(match.is_archived),
+            "status": STATUS_LABELS.get(status_key, status_key),
+            "status_key": status_key,
+            "added_at": entity.created_at.isoformat() if entity.created_at else None,
+            "added_by": added_by.name if added_by else None,
+            "reasons": reasons,
+            "applications": applications[:5],
+            "applications_total": len(applications),
+            "prior_rejection": prior,
+        },
+    }
+
+
 @router.post("/parse")
 async def magic_button_parse(
     data: MagicButtonData,

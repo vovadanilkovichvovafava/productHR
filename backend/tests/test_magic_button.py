@@ -189,3 +189,86 @@ async def test_resume_original_or_screenshot_never_ai(
         assert calls == [("screenshot", shot, "hh.ru")]
     else:
         assert calls == []
+
+
+# ── Окно «Уже был у нас» на странице резюме (04.12.2026) ─────────────────────
+
+async def test_known_candidate_shows_what_happened(client, db_session, organization, admin_user, funnel):
+    """Совпало ≥2 признака — окно есть: воронка с этапом и рекрутёром, отказ,
+    причины совпадения. И в журнал действий запрос не пишется (это просмотр)."""
+    from api.services.audit import should_audit
+    now = datetime.utcnow()
+    e = Entity(org_id=organization.id, name="Смирнова Анна", type=EntityType.candidate,
+               status=EntityStatus.rejected, email="anna@mail.test", created_by=admin_user.id)
+    db_session.add(e)
+    await db_session.commit()
+    db_session.add(VacancyApplication(
+        vacancy_id=funnel, entity_id=e.id, stage=ApplicationStage.rejected, stage_order=1,
+        applied_at=now, last_stage_change_at=now, updated_at=now, created_by=admin_user.id,
+        rejection_reason="Не вышла на связь",
+    ))
+    await db_session.commit()
+
+    r = await client.post("/api/magic-button/known-candidate", headers=_h(admin_user),
+                          json={"full_name": "Анна Смирнова", "email": "anna@mail.test"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["known"] is True
+    c = body["candidate"]
+    assert c["entity_id"] == e.id and c["archived"] is False
+    assert set(c["reasons"]) == {"ФИО", "почта"}
+    assert c["added_by"] == admin_user.name
+    assert [(a["vacancy_title"], a["stage"], a["recruiter_name"]) for a in c["applications"]] == [
+        ("Трафик", "Отказ", admin_user.name),
+    ]
+    assert c["prior_rejection"]["reason"] == "Не вышла на связь"
+    assert should_audit("POST", "/api/magic-button/known-candidate") is False
+
+
+async def test_known_candidate_needs_sure_match(client, db_session, organization, admin_user, funnel):
+    """Один признак (только почта, только ФИО) — тёзки и общие ящики бывают:
+    окно само всплывает, поэтому ложной тревоги быть не должно."""
+    e = Entity(org_id=organization.id, name="Смирнова Анна", type=EntityType.candidate,
+               status=EntityStatus.new, email="anna@mail.test", created_by=admin_user.id)
+    db_session.add(e)
+    await db_session.commit()
+    H = _h(admin_user)
+    for payload in ({"full_name": "Петров Пётр", "email": "anna@mail.test"},
+                    {"full_name": "Смирнова Анна"}):
+        r = await client.post("/api/magic-button/known-candidate", headers=H, json=payload)
+        assert r.status_code == 200, r.text
+        assert r.json() == {"known": False}, payload
+
+
+async def test_known_candidate_same_resume_link_is_enough(client, db_session, organization, admin_user, funnel):
+    """Та же ссылка на резюме — это та же страница, ошибиться нельзя: окно есть
+    даже при скрытых контактах и другом написании имени."""
+    e = Entity(org_id=organization.id, name="Anna Smirnova", type=EntityType.candidate,
+               status=EntityStatus.new, created_by=admin_user.id,
+               extra_data={"source_url": "https://hh.ru/resume/abc123"})
+    db_session.add(e)
+    await db_session.commit()
+    r = await client.post("/api/magic-button/known-candidate", headers=_h(admin_user),
+                          json={"full_name": "Кандидат hh.ru/abc123",
+                                "source_url": "https://hh.ru/resume/abc123?hhtmFrom=resume_search"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["known"] is True and "ссылка на резюме" in body["candidate"]["reasons"]
+    assert body["candidate"]["applications"] == []
+
+
+async def test_known_candidate_namesake_with_same_mailbox_name(client, db_session, organization, admin_user, funnel):
+    """Тёзки с ящиком из ФИО на разных почтовиках: матчер дублей считает это
+    «ФИО + почта» (сверяет и имя ящика до «@»), а окно — нет: для него почта
+    совпадает только целиком. Плашка в попапе (check-duplicate) не меняется."""
+    e = Entity(org_id=organization.id, name="Смирнова Анна", type=EntityType.candidate,
+               status=EntityStatus.new, email="smirnova.anna@gmail.com", created_by=admin_user.id)
+    db_session.add(e)
+    await db_session.commit()
+    H = _h(admin_user)
+    payload = {"full_name": "Анна Смирнова", "email": "smirnova.anna@mail.ru"}
+    r = await client.post("/api/magic-button/known-candidate", headers=H, json=payload)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"known": False}
+    r = await client.post("/api/magic-button/check-duplicate", headers=H, json=payload)
+    assert r.json()["is_duplicate"] is True

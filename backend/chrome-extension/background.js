@@ -203,6 +203,79 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (auth.refreshToken) await ensureFreshToken();
 });
 
+// Запрос с токеном: при 401 обновляет токен и повторяет. Общий для попапа
+// (API_REQUEST) и фоновой проверки «Уже был(а) у нас».
+async function authedRequest(url, method, body) {
+  let auth = await readAuth();
+  let resp = await apiFetch(url, method, body, auth.authToken);
+
+  if (resp.status !== 401) return resp;
+
+  const outcome = await ensureFreshToken();
+  if (outcome === 'refreshed') {
+    auth = await readAuth();
+    resp = await apiFetch(url, method, body, auth.authToken);
+    // Свежий токен, и всё равно 401 → сессия действительно мертва.
+    if (resp.status === 401) {
+      await chrome.storage.local.remove(['authToken', 'refreshToken']);
+      resp.authExpired = true;
+    }
+  } else if (outcome === 'auth_failed') {
+    await chrome.storage.local.remove(['authToken', 'refreshToken']);
+    resp.authExpired = true;
+  }
+  // outcome === 'transient': рефреш сорвался на сети/таймауте/сне воркера.
+  // Сессия скорее всего жива — НЕ разлогиниваем, попап просто покажет
+  // ошибку запроса, а следующий вызов повторит попытку.
+  return resp;
+}
+
+// ---- Окно «Уже был(а) у нас» (04.12.2026) ----
+// Каждый парсер при открытии резюме сам присылает PARSE_RESULT. По нему тихо
+// спрашиваем сервер, был ли человек у нас ТОЧНО, и если да — просим вкладку
+// показать окно в правом верхнем углу (content/known.js). Выключается
+// кнопкой в самом окне или галочкой в попапе (knownAlertsOff).
+const KNOWN_OFF_KEY = 'knownAlertsOff';
+// Вкладка → по какому разбору уже спрашивали. Парсер шлёт результат и при
+// «↻»/открытии попапа, LinkedIn — дважды; одно и то же резюме — один запрос,
+// и окно, закрытое крестиком, не всплывает снова, пока не открыли другое.
+const knownAsked = new Map();
+chrome.tabs.onRemoved.addListener((tabId) => knownAsked.delete(tabId));
+
+async function checkKnownCandidate(tabId, pageUrl, data) {
+  if (!tabId || !data) return;
+  const signature = JSON.stringify([
+    (data.source_url || pageUrl || '').split('#')[0], data.full_name, data.email, data.phone, data.telegram,
+  ]);
+  if (knownAsked.get(tabId) === signature) return;
+  knownAsked.set(tabId, signature);
+
+  const s = await chrome.storage.local.get([KNOWN_OFF_KEY, 'authToken']);
+  if (s[KNOWN_OFF_KEY]) return;
+  // Нет своего токена — пробуем живую веб-сессию (как при открытии попапа).
+  // Не вошёл нигде — молчим: окно входа здесь не к месту.
+  if (!s.authToken && (await ensureFreshToken()) !== 'refreshed') {
+    knownAsked.delete(tabId);
+    return;
+  }
+  const { serverUrl } = await readAuth();
+  const resp = await authedRequest(serverUrl + '/api/magic-button/known-candidate', 'POST', {
+    full_name: data.name_is_placeholder ? '' : (data.full_name || ''),
+    email: data.email || null,
+    phone: data.phone || null,
+    telegram: data.telegram || null,
+    source_url: data.source_url || pageUrl || null,
+  });
+  if (!resp.success) {
+    knownAsked.delete(tabId);  // сеть подвела — следующий разбор спросит снова
+    return;
+  }
+  if (!resp.data || !resp.data.known) return;
+  chrome.tabs.sendMessage(tabId, {
+    type: 'SHOW_KNOWN_CANDIDATE', candidate: resp.data.candidate, base: serverUrl, pageUrl,
+  }, () => void chrome.runtime.lastError);
+}
+
 // Handle messages from content scripts and popup
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'PARSE_RESULT') {
@@ -213,6 +286,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       _captured_at: Date.now(),
     });
     chrome.storage.local.set({ parsedData: tagged });
+    if (sender && sender.tab && sender.tab.id) {
+      checkKnownCandidate(sender.tab.id, sender.tab.url || '', message.data).catch(() => {});
+    }
   }
   if (message.type === 'GET_PARSED_DATA') {
     chrome.storage.local.get('parsedData', (result) => {
@@ -263,7 +339,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           await chrome.scripting.executeScript({
             target: { tabId: tab.id },
             // common.js первым — парсеры зависят от window.__ENC__.
-            files: ['content/common.js', scriptFile],
+            files: ['content/common.js', 'content/known.js', scriptFile],
           });
           // После инжекта content-скрипт сам вызовет PARSE_RESULT, либо
           // RE_PARSE listener зарегистрируется и ответит на повторный запрос.
@@ -303,31 +379,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'API_REQUEST') {
     // Запрос идёт отсюда: у service worker нет CORS-ограничений попапа, и он
     // переживает закрытие попапа, поэтому обновление токена не теряется.
-    (async () => {
-      const { url, method, body } = message;
-      let auth = await readAuth();
-      let resp = await apiFetch(url, method, body, auth.authToken);
-
-      if (resp.status !== 401) { sendResponse(resp); return; }
-
-      const outcome = await ensureFreshToken();
-      if (outcome === 'refreshed') {
-        auth = await readAuth();
-        resp = await apiFetch(url, method, body, auth.authToken);
-        // Свежий токен, и всё равно 401 → сессия действительно мертва.
-        if (resp.status === 401) {
-          await chrome.storage.local.remove(['authToken', 'refreshToken']);
-          resp.authExpired = true;
-        }
-      } else if (outcome === 'auth_failed') {
-        await chrome.storage.local.remove(['authToken', 'refreshToken']);
-        resp.authExpired = true;
-      }
-      // outcome === 'transient': рефреш сорвался на сети/таймауте/сне воркера.
-      // Сессия скорее всего жива — НЕ разлогиниваем, попап просто покажет
-      // ошибку запроса, а следующий вызов повторит попытку.
-      sendResponse(resp);
-    })();
+    authedRequest(message.url, message.method, message.body).then(sendResponse);
     return true;
   }
 });

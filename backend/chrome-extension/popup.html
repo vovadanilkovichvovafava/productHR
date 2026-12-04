@@ -97,6 +97,9 @@
     .btn.warning { background: var(--warn); color: #2a2418; }
 
     .error { color: var(--danger); font-size: 12px; margin-top: 8px; }
+    /* Окно «Уже был(а) у нас» на странице резюме (content/known.js) — вкл/выкл. */
+    .known-toggle { display: flex; align-items: center; gap: 8px; margin-top: 12px; padding: 8px 12px; border-radius: 12px; background: var(--card); color: var(--sub); font-size: 12px; cursor: pointer; }
+    .known-toggle input { accent-color: var(--accent); width: 14px; height: 14px; margin: 0; flex-shrink: 0; cursor: pointer; }
     .footer { display: flex; justify-content: center; gap: 10px; margin-top: 12px; font-size: 11px; color: var(--faint); }
     .footer a { color: var(--faint); text-decoration: none; }
     .footer a:hover { color: var(--sub); }
@@ -214,6 +217,11 @@
 
       <button class="btn btn-primary" id="addBtn">Добавить кандидата</button>
       <div class="error" id="addError"></div>
+
+      <label class="known-toggle" title="Окно в правом верхнем углу страницы резюме: что с человеком было у нас">
+        <input type="checkbox" id="knownAlertsToggle" checked>
+        Предупреждать, если кандидат уже был(а) у нас
+      </label>
 
       <div class="footer">
         <a href="#" id="logoutLink">Выйти из аккаунта</a>
