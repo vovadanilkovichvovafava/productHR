@@ -657,6 +657,16 @@ async def init_database():
     except Exception as e:
         logger.warning(f"Board stage sync failed (non-critical): {e}")
 
+    # Статус кандидата за переводом в ЗАКРЫТОЙ воронке, когда открытых нет
+    # (08.12.2026, services/closed_funnel_sync.py). Одноразово.
+    try:
+        from ..services.closed_funnel_sync import sync_closed_funnel_status_once
+        from ..database import AsyncSessionLocal
+        async with AsyncSessionLocal() as session:
+            await sync_closed_funnel_status_once(session)
+    except Exception as e:
+        logger.warning(f"Closed funnel status sync failed (non-critical): {e}")
+
     # Ментор практики — только тег у ФИО: старый выбор на доске и перенос
     # ClickUp переезжают в теги (16.11.2026, services/practice_mentor.py).
     try:

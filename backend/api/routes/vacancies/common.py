@@ -961,6 +961,23 @@ async def recompute_entity_status(
             Vacancy.deleted_at.is_(None),
         )
     )).scalars().all()
+    if not apps and moved_app_ids:
+        # Открытых воронок нет, а этап сейчас РУКАМИ сменили в закрытой: карточка
+        # показывает закрытую воронку как обычную, с кнопкой «Сменить этап
+        # подбора». Без этого блока заявка уходила в «Отказ», а общий статус
+        # оставался прежним — на «Все кандидаты» человек с отказом висел в
+        # «Интервью с HR» (Эльвира, 08.12.2026, Max Krupenko, «Growth Manager»).
+        # Пассивный пересчёт (без перевода в этом действии) закрытые по-прежнему
+        # не трогает: там статус мог уйти дальше переводом вне воронок.
+        apps = (await db.execute(
+            select(VacancyApplication)
+            .join(Vacancy, VacancyApplication.vacancy_id == Vacancy.id)
+            .where(
+                VacancyApplication.entity_id == entity_id,
+                VacancyApplication.id.in_(list(moved_app_ids)),
+                Vacancy.deleted_at.is_(None),
+            )
+        )).scalars().all()
     primary = pick_primary_application(apps)
     if primary is None or primary.stage not in STAGE_SYNC_MAP:
         return

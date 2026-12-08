@@ -291,3 +291,43 @@ async def test_entity_edit_with_status_now_writes_history(
     )
     assert r.status_code == 200, r.text
     assert await _transitions(db_session, app.id) == [("applied", "phone_screen", None)]
+
+
+async def test_stage_in_closed_vacancy_moves_status_when_no_open_funnel(
+    client: AsyncClient, db_session: AsyncSession, organization: Organization,
+    department: Department, admin_user: User, org_owner: OrgMember,
+    candidate_entity: Entity,
+):
+    """Эльвира, 08.12.2026: в закрытой воронке «Growth Manager» кандидата
+    перевели в «Отказ», а на «Все кандидаты» он остался в «Интервью с HR» —
+    общий статус считался только по открытым воронкам. Открытых нет — ручной
+    перевод в закрытой двигает и статус."""
+    vac = await _vacancy(db_session, organization, department, admin_user, "Growth Manager", VacancyStatus.closed)
+    app = await _application(db_session, vac, candidate_entity, admin_user, ApplicationStage.phone_screen)
+    candidate_entity.status = EntityStatus.practice  # «Интервью с HR»
+    await db_session.commit()
+    r = await client.put(f"/api/vacancies/applications/{app.id}", json={"stage": "rejected"},
+                         headers=_headers(admin_user))
+    assert r.status_code == 200, r.text
+    assert r.json()["entity_status"] == "rejected"
+    await db_session.refresh(candidate_entity)
+    assert candidate_entity.status == EntityStatus.rejected
+
+
+async def test_stage_in_closed_vacancy_keeps_status_of_open_funnel(
+    client: AsyncClient, db_session: AsyncSession, organization: Organization,
+    department: Department, admin_user: User, org_owner: OrgMember,
+    candidate_entity: Entity,
+):
+    """Есть живая открытая воронка — статус по ней, правка закрытой его не трогает."""
+    open_vac = await _vacancy(db_session, organization, department, admin_user, "Трафик")
+    closed_vac = await _vacancy(db_session, organization, department, admin_user, "Старая", VacancyStatus.closed)
+    await _application(db_session, open_vac, candidate_entity, admin_user, ApplicationStage.phone_screen)
+    old = await _application(db_session, closed_vac, candidate_entity, admin_user, ApplicationStage.screening)
+    candidate_entity.status = EntityStatus.practice
+    await db_session.commit()
+    r = await client.put(f"/api/vacancies/applications/{old.id}", json={"stage": "rejected"},
+                         headers=_headers(admin_user))
+    assert r.status_code == 200, r.text
+    await db_session.refresh(candidate_entity)
+    assert candidate_entity.status == EntityStatus.practice
