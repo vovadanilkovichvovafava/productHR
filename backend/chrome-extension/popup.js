@@ -682,11 +682,18 @@ async function handleAuthExpired() {
 // сюда возвращается authExpired === true ТОЛЬКО когда обновиться не удалось и
 // сервер подтвердил, что сессия мертва. Сетевой сбой, таймаут или сон воркера
 // сюда не попадают — на них попап больше не разлогинивает.
-// Оригинальный PDF резюме с hh.ru/rabota.by (16.11.2026): во вкладке «Резюме»
-// будет страница как на сайте, а не ИИ-профиль. Не дождались или сайт не
-// отдал — null, сервер сделает ИИ-профиль, как раньше.
+// Оригинальный PDF резюме с сайта: hh.ru/rabota.by (16.11.2026) — кнопка
+// «Скачать → PDF», LinkedIn (2.6.0) — «Ещё → Сохранить в формате PDF». Во
+// вкладке «Резюме» будет документ сайта, а не скриншот. Не дождались или сайт
+// не отдал — null, попап снимет скриншот; причина уходит на сервер в лог
+// (`lastResumePdfNote`), чтобы было видно, почему у кандидата скриншот.
+const PDF_SOURCES = { 'hh.ru': 12000, 'rabota.by': 12000, 'linkedin.com': 25000 };
+let lastResumePdfNote = null;
+
 async function fetchOriginalResumePdf(source) {
-  if (source !== 'hh.ru' && source !== 'rabota.by') return null;
+  lastResumePdfNote = null;
+  const waitMs = PDF_SOURCES[source];
+  if (!waitMs) return null;
   try {
     const tabs = await new Promise((r) => chrome.tabs.query({ active: true, currentWindow: true }, r));
     const tab = tabs && tabs[0];
@@ -694,13 +701,16 @@ async function fetchOriginalResumePdf(source) {
     const res = await Promise.race([
       new Promise((resolve) => {
         chrome.tabs.sendMessage(tab.id, { type: 'FETCH_RESUME_PDF' }, (resp) => {
-          resolve(chrome.runtime.lastError ? null : resp);
+          resolve(chrome.runtime.lastError ? { ok: false, reason: 'no-content-script' } : resp);
         });
       }),
-      new Promise((resolve) => setTimeout(() => resolve(null), 12000)),
+      new Promise((resolve) => setTimeout(() => resolve({ ok: false, reason: 'timeout' }), waitMs)),
     ]);
-    return res && res.ok ? res.base64 : null;
+    if (res && res.ok) return res.base64;
+    lastResumePdfNote = String((res && res.reason) || 'no-answer').slice(0, 200);
+    return null;
   } catch (e) {
+    lastResumePdfNote = String((e && e.message) || e).slice(0, 200);
     return null;
   }
 }
@@ -908,6 +918,7 @@ document.getElementById('addBtn').addEventListener('click', async () => {
   try {
     const manualName = document.getElementById('manualName')?.value?.trim();
     const finalName = (parsedData.name_is_placeholder && manualName) ? manualName : parsedData.full_name;
+    if (parsedData.source === 'linkedin.com') btn.textContent = 'Берём PDF профиля…';
     const resumePdf = await fetchOriginalResumePdf(parsedData.source);
     // Нет PDF с сайта — скриншот страницы (2.2.0). ИИ-резюме сервер не делает.
     let resumeShot = null;
@@ -919,6 +930,7 @@ document.getElementById('addBtn').addEventListener('click', async () => {
     const resp = await apiRequest('POST', '/api/magic-button/parse', {
       resume_pdf_base64: resumePdf,
       resume_screenshot_base64: resumeShot,
+      resume_pdf_note: lastResumePdfNote,
       full_name: finalName,
       email: parsedData.email || manualEmail || null,
       phone: parsedData.phone || manualPhone || null,

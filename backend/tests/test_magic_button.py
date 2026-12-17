@@ -191,6 +191,46 @@ async def test_resume_original_or_screenshot_never_ai(
         assert calls == []
 
 
+async def test_linkedin_profile_pdf_is_original_not_screenshot(
+    client, admin_user, org_owner, monkeypatch, caplog,
+):
+    """Эльвира, 17.12.2026: с LinkedIn в карточку уходил скриншот страницы, а
+    не документ. Расширение 2.6.0 присылает PDF «Сохранить в формате PDF» —
+    он кладётся оригиналом, скриншот при этом не нужен. Не взяли — причина
+    из расширения в логе MAGIC_RESUME."""
+    import base64
+    import logging
+    calls = []
+
+    async def original(entity_id, org_id, user_id, pdf_bytes, source):
+        calls.append(("original", source))
+
+    async def screenshot(entity_id, org_id, user_id, image_bytes, source):
+        calls.append(("screenshot", source))
+
+    monkeypatch.setattr(magic_button, "_attach_original_resume_pdf", original)
+    monkeypatch.setattr(magic_button, "_attach_resume_screenshot", screenshot)
+    pdf = b"%PDF-1.4 linkedin profile"
+    body = _payload(full_name="Профиль Линкедин", source="linkedin.com",
+                    source_url="https://www.linkedin.com/in/test-profile/")
+    body["resume_pdf_base64"] = base64.b64encode(pdf).decode()
+    body["resume_screenshot_base64"] = base64.b64encode(b"\xff\xd8\xff shot").decode()
+    r = await client.post("/api/magic-button/parse", headers=_h(admin_user), json=body)
+    assert r.status_code == 200, r.text
+    assert calls == [("original", "linkedin.com")]
+
+    calls.clear()
+    body = _payload(full_name="Профиль Без Пдф", source="linkedin.com",
+                    source_url="https://www.linkedin.com/in/test-profile-2/")
+    body["resume_pdf_note"] = "no-download"
+    body["resume_screenshot_base64"] = base64.b64encode(b"\xff\xd8\xff shot").decode()
+    with caplog.at_level(logging.INFO):
+        r = await client.post("/api/magic-button/parse", headers=_h(admin_user), json=body)
+    assert r.status_code == 200, r.text
+    assert calls == [("screenshot", "linkedin.com")]
+    assert any("no site pdf: no-download" in m for m in caplog.messages)
+
+
 # ── Окно «Уже был у нас» на странице резюме (04.12.2026) ─────────────────────
 
 async def test_known_candidate_shows_what_happened(client, db_session, organization, admin_user, funnel):

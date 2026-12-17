@@ -92,6 +92,10 @@ class MagicButtonData(BaseModel):
     # нет ни PDF, ни скриншота (старое расширение) — во вкладке «Резюме»
     # пусто, резюме открывается по ссылке «Источник».
     resume_screenshot_base64: Optional[str] = None
+    # Почему PDF с сайта не взяли (расширение 2.6.0+): «no-download»,
+    # «no-pdf-item», «timeout»… Только для лога MAGIC_RESUME — видно, почему у
+    # кандидата скриншот, а не документ.
+    resume_pdf_note: Optional[str] = None
 
 class MagicButtonResponse(BaseModel):
     success: bool
@@ -718,6 +722,11 @@ async def _do_magic_parse(data, db, current_user, background_tasks: BackgroundTa
             _download_candidate_photo_eager, entity_id, org_id, user_id, data.photo_url, data.full_name
         )
     original_pdf = _decode_original_pdf(data.resume_pdf_base64, entity_id)
+    if not original_pdf and data.resume_pdf_note:
+        logger.info(
+            "MAGIC_RESUME: entity=%s source=%s no site pdf: %s",
+            entity_id, data.source, data.resume_pdf_note[:200],
+        )
     screenshot = None if original_pdf else _decode_screenshot(data.resume_screenshot_base64, entity_id)
     if original_pdf:
         background_tasks.add_task(

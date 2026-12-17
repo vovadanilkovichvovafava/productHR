@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Staffwise Magic Button",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "Добавляйте кандидатов в Staffwise одним кликом",
-  "permissions": ["activeTab", "storage", "scripting", "cookies", "alarms"],
+  "permissions": ["activeTab", "storage", "scripting", "cookies", "alarms", "downloads"],
   "host_permissions": [
     "https://hh.ru/*",
     "https://*.hh.ru/*",

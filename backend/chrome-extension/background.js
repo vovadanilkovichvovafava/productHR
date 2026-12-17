@@ -427,6 +427,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  // PDF профиля LinkedIn (2.6.0). Content-скрипт сам жмёт «Ещё → Сохранить в
+  // формате PDF», а файл LinkedIn отдаёт обычным скачиванием — его адрес
+  // ловим здесь (chrome.downloads), скачивание отменяем, чтобы у рекрутёра в
+  // «Загрузках» не копились Profile (N).pdf.
+  if (message.type === 'LI_PDF_ARM') {
+    armLinkedinPdfCatch();
+    sendResponse({ armed: true });
+    return false;
+  }
+  if (message.type === 'LI_PDF_WAIT') {
+    waitLinkedinPdf(message.timeoutMs || 15000).then(sendResponse);
+    return true;
+  }
+  if (message.type === 'LI_PDF_FETCH') {
+    // Запасной путь, если content-скрипту адрес не отдался (другой домен).
+    fetchPdfAsBase64(message.url).then(sendResponse);
+    return true;
+  }
+
   if (message.type === 'KNOWN_INDEX_TOUCH') {
     refreshKnownIndex();
     return false;
@@ -444,3 +463,74 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 });
+
+
+// ── PDF профиля LinkedIn (2.6.0) ──
+// Эльвира, 17.12.2026: «вместо резюме (документа) скачивается скрин профиля».
+// У LinkedIn нет прямой ссылки на PDF: «Сохранить в формате PDF» шлёт
+// внутренний запрос, и файл приходит скачиванием. Ловим его 20 с после
+// нажатия: адрес — с linkedin.com/licdn.com (или blob: страницы), похоже на PDF.
+let liPdfCatch = null; // { until, url, waiters: [] }
+
+function looksLikeLinkedinPdf(item) {
+  const url = (item && (item.finalUrl || item.url)) || '';
+  const hay = `${url} ${item.filename || ''} ${item.mime || ''}`;
+  const fromLinkedin = /^blob:https:\/\/www\.linkedin\.com\//.test(url)
+    || /^data:application\/pdf/.test(url)
+    || /^https:\/\/([a-z0-9-]+\.)*(linkedin\.com|licdn\.com)\//i.test(url);
+  return fromLinkedin && (/pdf|ambry/i.test(hay));
+}
+
+function armLinkedinPdfCatch() {
+  liPdfCatch = { until: Date.now() + 20000, url: null, waiters: [] };
+}
+
+function finishLinkedinPdf(result) {
+  const c = liPdfCatch;
+  liPdfCatch = null;
+  if (c) c.waiters.forEach((w) => w(result));
+}
+
+function waitLinkedinPdf(timeoutMs) {
+  return new Promise((resolve) => {
+    const c = liPdfCatch;
+    if (!c) { resolve({ ok: false, reason: 'not-armed' }); return; }
+    if (c.url) { finishLinkedinPdf({ ok: true, url: c.url }); resolve({ ok: true, url: c.url }); return; }
+    c.waiters.push(resolve);
+    setTimeout(() => {
+      if (liPdfCatch === c) finishLinkedinPdf({ ok: false, reason: 'no-download' });
+    }, timeoutMs);
+  });
+}
+
+if (chrome.downloads && chrome.downloads.onCreated) {
+  chrome.downloads.onCreated.addListener((item) => {
+    const c = liPdfCatch;
+    if (!c || Date.now() > c.until || !looksLikeLinkedinPdf(item)) return;
+    const url = item.finalUrl || item.url;
+    // Свой файл рекрутёру не нужен — карточка получит PDF сама.
+    chrome.downloads.cancel(item.id, () => {
+      void chrome.runtime.lastError;
+      chrome.downloads.erase({ id: item.id }, () => void chrome.runtime.lastError);
+    });
+    if (c.waiters.length) finishLinkedinPdf({ ok: true, url });
+    else c.url = url;
+  });
+}
+
+async function fetchPdfAsBase64(url) {
+  try {
+    const resp = await fetch(url, { credentials: 'include' });
+    if (!resp.ok) return { ok: false, reason: 'http ' + resp.status };
+    const buf = await resp.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    if (String.fromCharCode(...bytes.slice(0, 4)) !== '%PDF') return { ok: false, reason: 'not-pdf' };
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return { ok: true, base64: btoa(bin), size: bytes.length };
+  } catch (e) {
+    return { ok: false, reason: String((e && e.message) || e) };
+  }
+}

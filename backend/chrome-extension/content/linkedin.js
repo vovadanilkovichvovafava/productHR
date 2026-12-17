@@ -560,5 +560,138 @@
       })();
       return true; // sendResponse асинхронный — держим порт открытым
     }
+    if (msg && msg.type === 'FETCH_RESUME_PDF') {
+      fetchProfilePdf().then(function (res) {
+        console.log('[HR-Bot Magic Button] LinkedIn pdf:', res.ok ? res.size + ' bytes' : res.reason);
+        sendResponse(res);
+      });
+      return true;
+    }
   });
+
+  // ── PDF профиля (2.6.0) ──
+  // Эльвира, 17.12.2026: в карточку уходил скриншот страницы, а не резюме.
+  // У LinkedIn свой документ — «Ещё → Сохранить в формате PDF» (тот же, что
+  // рекрутёры качали руками). Прямой ссылки на него нет: пункт меню шлёт
+  // внутренний запрос, файл приходит скачиванием. Поэтому жмём меню сами,
+  // фон (background.js) ловит это скачивание и отдаёт адрес, файл читаем здесь
+  // — со страницы LinkedIn он открывается под входом рекрутёра. Не вышло —
+  // попап, как раньше, снимет скриншот.
+  const PDF_MAX_BYTES = 10 * 1024 * 1024;
+  const PDF_ITEM_RE = /PDF/i;
+  const MORE_LABEL_RE = /^(ещ[её]|more|more actions|другие действия|просмотреть дополнительные опции)$/i;
+
+  function bg(message) {
+    return new Promise(function (resolve) {
+      try {
+        chrome.runtime.sendMessage(message, function (resp) {
+          resolve(chrome.runtime.lastError ? null : resp);
+        });
+      } catch (_) { resolve(null); }
+    });
+  }
+
+  function realClick(el) {
+    const opts = { bubbles: true, cancelable: true, view: window };
+    try { el.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch (_) { /* старый браузер */ }
+    el.dispatchEvent(new MouseEvent('mousedown', opts));
+    try { el.dispatchEvent(new PointerEvent('pointerup', opts)); } catch (_) { /* старый браузер */ }
+    el.dispatchEvent(new MouseEvent('mouseup', opts));
+    el.click();
+  }
+
+  function findPdfMenuItem() {
+    const items = document.querySelectorAll('[role="menuitem"]');
+    for (const it of items) {
+      const t = (it.innerText || it.textContent || '').trim();
+      if (PDF_ITEM_RE.test(t) && t.length < 60) return it;
+    }
+    return null;
+  }
+
+  // Кнопки «Ещё» в порядке сверху вниз: первая — в шапке профиля. Чужие «Ещё»
+  // (в ленте, у рекомендаций) меню без PDF — их пропускаем.
+  function moreButtons() {
+    const all = [...document.querySelectorAll('button[aria-label], [role="button"][aria-label]')]
+      .filter(function (b) { return MORE_LABEL_RE.test((b.getAttribute('aria-label') || '').trim()); })
+      .filter(function (b) { return b.getBoundingClientRect().width > 0; });
+    all.sort(function (a, b) {
+      return (a.getBoundingClientRect().top + window.scrollY) - (b.getBoundingClientRect().top + window.scrollY);
+    });
+    return all.slice(0, 4);
+  }
+
+  async function waitFor(fn, ms) {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+      const v = fn();
+      if (v) return v;
+      await sleep(100);
+    }
+    return null;
+  }
+
+  function closeMenu() {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  }
+
+  function toBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin);
+  }
+
+  async function readPdf(url) {
+    try {
+      const resp = await fetch(url, { credentials: 'include' });
+      if (!resp.ok) return { ok: false, reason: 'http ' + resp.status };
+      const buf = await resp.arrayBuffer();
+      const head = String.fromCharCode.apply(null, new Uint8Array(buf.slice(0, 4)));
+      if (head !== '%PDF') return { ok: false, reason: 'not-pdf' };
+      if (buf.byteLength > PDF_MAX_BYTES) return { ok: false, reason: 'too-big' };
+      return { ok: true, base64: toBase64(buf), size: buf.byteLength };
+    } catch (e) {
+      return { ok: false, reason: 'fetch: ' + String((e && e.message) || e) };
+    }
+  }
+
+  async function fetchProfilePdf() {
+    const startY = window.scrollY;
+    try {
+      let item = findPdfMenuItem();
+      if (!item) {
+        const buttons = moreButtons();
+        if (!buttons.length) return { ok: false, reason: 'no-more-button' };
+        for (const b of buttons) {
+          realClick(b);
+          item = await waitFor(findPdfMenuItem, 1500);
+          if (item) break;
+          closeMenu();
+          await sleep(200);
+        }
+      }
+      if (!item) return { ok: false, reason: 'no-pdf-item' };
+      const armed = await bg({ type: 'LI_PDF_ARM' });
+      if (!armed || !armed.armed) { closeMenu(); return { ok: false, reason: 'no-background' }; }
+      realClick(item);
+      // LinkedIn собирает файл на сервере: обычно 2–5 с.
+      const caught = await bg({ type: 'LI_PDF_WAIT', timeoutMs: 15000 });
+      if (!caught || !caught.ok) return { ok: false, reason: (caught && caught.reason) || 'no-download' };
+      let res = await readPdf(caught.url);
+      if (!res.ok && !/^blob:/.test(caught.url)) {
+        const viaBg = await bg({ type: 'LI_PDF_FETCH', url: caught.url });
+        if (viaBg && viaBg.ok) res = viaBg;
+        else res = { ok: false, reason: res.reason + '; bg: ' + ((viaBg && viaBg.reason) || 'no-answer') };
+      }
+      return res;
+    } catch (e) {
+      return { ok: false, reason: String((e && e.message) || e) };
+    } finally {
+      closeMenu();
+      window.scrollTo(0, startY);
+    }
+  }
 })();
